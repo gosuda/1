@@ -1,0 +1,248 @@
+package vquic
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+)
+
+const (
+	defaultMaxFallbackProxies = 64
+	defaultFallbackIdleTTL    = 10 * time.Second
+	maxFallbackUDPBytes       = 2048
+)
+
+type fallbackSlot struct {
+	conn     net.Conn
+	flow     *veil.FallbackFlow
+	release  func()
+	lastUsed time.Time
+}
+
+// UDPFallbackProxy transparently relays unauthenticated QUIC/UDP probes to a
+// genuine external HTTP/3 target over bounded per-source connected UDP sockets
+// with two-gear anti-open-proxy rate limiting and 3x anti-amplification bounds.
+type UDPFallbackProxy struct {
+	maxProxies int
+	idleTTL    time.Duration
+	dial       func(context.Context, string) (net.Conn, error)
+	limiter    *veil.FallbackLimiter
+	closeCh    chan struct{}
+
+	mu sync.Mutex
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
+	slots map[netip.AddrPort]*fallbackSlot
+	wg    sync.WaitGroup
+}
+
+// NewUDPFallbackProxy creates a bounded UDP active-probe relay with default
+// hardened anti-open-proxy and anti-amplification limits.
+func NewUDPFallbackProxy(maxProxies int, idleTTL time.Duration, dial func(context.Context, string) (net.Conn, error)) *UDPFallbackProxy {
+	return NewUDPFallbackProxyWithLimiter(maxProxies, idleTTL, dial, nil)
+}
+
+// NewUDPFallbackProxyWithLimiter creates a bounded UDP active-probe relay
+// backed by limiter (defaults to DefaultUDPFallbackPolicy when nil).
+func NewUDPFallbackProxyWithLimiter(maxProxies int, idleTTL time.Duration, dial func(context.Context, string) (net.Conn, error), limiter *veil.FallbackLimiter) *UDPFallbackProxy {
+	if maxProxies <= 0 {
+		maxProxies = defaultMaxFallbackProxies
+	}
+	if idleTTL <= 0 {
+		idleTTL = defaultFallbackIdleTTL
+	}
+	if dial == nil {
+		var d net.Dialer
+		dial = func(ctx context.Context, addr string) (net.Conn, error) {
+			return d.DialContext(ctx, "udp", addr)
+		}
+	}
+	if limiter == nil {
+		limiter = veil.NewFallbackLimiter(veil.DefaultUDPFallbackPolicy(), nil)
+	}
+	return &UDPFallbackProxy{
+		maxProxies: maxProxies,
+		idleTTL:    idleTTL,
+		dial:       dial,
+		limiter:    limiter,
+		closeCh:    make(chan struct{}),
+		slots:      make(map[netip.AddrPort]*fallbackSlot),
+	}
+}
+
+// Forward relays rawDatagram from source to target and delivers upstream UDP
+// replies back via reply(source, datagram), enforcing per-subnet concurrency,
+// anti-amplification, byte/packet caps, and Gear-2 slow-rate pacing.
+func (p *UDPFallbackProxy) Forward(ctx context.Context, source netip.AddrPort, target string, rawDatagram []byte, reply func(netip.AddrPort, []byte)) error {
+	if target == "" || !source.IsValid() || len(rawDatagram) == 0 {
+		return nil
+	}
+	slot, err := p.getOrOpenSlot(ctx, source, target, reply)
+	if err != nil {
+		return err
+	}
+	if !slot.flow.RecordUDPInbound(int64(len(rawDatagram))) {
+		p.removeSlot(source, slot)
+		return veil.ErrFallbackBudgetEnd
+	}
+	_ = slot.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, err = slot.conn.Write(rawDatagram)
+	return err
+}
+
+func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrPort, target string, reply func(netip.AddrPort, []byte)) (*fallbackSlot, error) {
+	now := time.Now()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if existing := p.slots[source]; existing != nil {
+		existing.lastUsed = now
+		p.mu.Unlock()
+		return existing, nil
+	}
+	p.mu.Unlock()
+
+	release, ok := p.limiter.Acquire(net.UDPAddrFromAddrPort(source))
+	if !ok {
+		return nil, veil.ErrFallbackRejected
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	conn, err := p.dial(dialCtx, target)
+	if err != nil {
+		release()
+		return nil, err
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = conn.Close()
+		release()
+		return nil, ErrClosed
+	}
+	if existing := p.slots[source]; existing != nil {
+		existing.lastUsed = now
+		p.mu.Unlock()
+		_ = conn.Close()
+		release()
+		return existing, nil
+	}
+	if len(p.slots) >= p.maxProxies {
+		p.evictOldestLocked()
+	}
+	slot := &fallbackSlot{
+		conn:     conn,
+		flow:     p.limiter.NewFlow(),
+		release:  release,
+		lastUsed: now,
+	}
+	p.slots[source] = slot
+	p.wg.Add(1)
+	p.mu.Unlock()
+
+	go p.readLoop(source, slot, reply)
+	return slot, nil
+}
+
+// +checklocks:p.mu
+func (p *UDPFallbackProxy) evictOldestLocked() {
+	var oldestKey netip.AddrPort
+	var oldestSlot *fallbackSlot
+	for key, slot := range p.slots {
+		if oldestSlot == nil || slot.lastUsed.Before(oldestSlot.lastUsed) {
+			oldestKey = key
+			oldestSlot = slot
+		}
+	}
+	if oldestSlot != nil {
+		delete(p.slots, oldestKey)
+		_ = oldestSlot.conn.Close()
+		if oldestSlot.release != nil {
+			oldestSlot.release()
+		}
+	}
+}
+
+func (p *UDPFallbackProxy) readLoop(source netip.AddrPort, slot *fallbackSlot, reply func(netip.AddrPort, []byte)) {
+	defer p.wg.Done()
+	defer p.removeSlot(source, slot)
+	buf := make([]byte, maxFallbackUDPBytes)
+	for {
+		rem := slot.flow.Remaining()
+		if rem <= 0 {
+			return
+		}
+		deadline := time.Now().Add(min(p.idleTTL, rem))
+		_ = slot.conn.SetReadDeadline(deadline)
+		n, err := slot.conn.Read(buf)
+		if err != nil {
+			return
+		}
+		if n <= 0 {
+			continue
+		}
+		waitDur, allowed := slot.flow.AllowUDPOutbound(int64(n))
+		if !allowed {
+			return
+		}
+		if waitDur > 0 {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-timer.C:
+			case <-p.closeCh:
+				timer.Stop()
+				return
+			}
+		}
+		p.mu.Lock()
+		slot.lastUsed = time.Now()
+		p.mu.Unlock()
+		if reply != nil {
+			reply(source, append([]byte(nil), buf[:n]...))
+		}
+	}
+}
+
+func (p *UDPFallbackProxy) removeSlot(source netip.AddrPort, slot *fallbackSlot) {
+	p.mu.Lock()
+	if cur := p.slots[source]; cur == slot {
+		delete(p.slots, source)
+	}
+	p.mu.Unlock()
+	_ = slot.conn.Close()
+	if slot.release != nil {
+		slot.release()
+	}
+}
+
+// Close closes all active fallback UDP sockets and waits for relay goroutines.
+func (p *UDPFallbackProxy) Close() error {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.closeCh)
+	}
+	slots := make([]*fallbackSlot, 0, len(p.slots))
+	for key, slot := range p.slots {
+		slots = append(slots, slot)
+		delete(p.slots, key)
+	}
+	p.mu.Unlock()
+	for _, slot := range slots {
+		_ = slot.conn.Close()
+		if slot.release != nil {
+			slot.release()
+		}
+	}
+	p.wg.Wait()
+	return nil
+}
