@@ -1,0 +1,1026 @@
+package vtls
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+	"gosuda.org/ivnp/internal/pool"
+)
+
+const (
+	minKeyUpdateBytes = 128 << 20 // 128 MiB minimum before automatic KeyUpdate
+	maxKeyUpdateBytes = 512 << 20 // 512 MiB maximum before automatic KeyUpdate
+
+	initialWriteQueueCap = 16
+	writeQueueCapacity   = 512
+	writeQueueMaxBytes   = 4 << 20 // 4 MiB per-session send queue budget
+	maxBatchRecords      = 3
+	wireBufPoolBytes     = 64 << 10                                             // 64 KiB pooled slab (holds 3 full 16405 B TLS records)
+	maxTLSRecordWire     = tlsRecordHeaderLen + maxRecordPlaintext + aeadTagLen // 16405 B
+	readBufferBytes      = 64 << 10                                             // 64 KiB sliding TCP read buffer
+)
+
+type vtlsWriteReq struct {
+	lease      *pool.Lease
+	done       chan error
+	n          int
+	inline     [frameHeaderLen]byte
+	useInline  bool
+	keyUpdate  bool
+	requestUpd bool
+	flushSync  bool
+}
+
+type vtlsWriteQueue struct {
+	// +checklocks:mu
+	ring []vtlsWriteReq
+	// +checklocks:mu
+	notFull chan struct{}
+	notify  chan struct{}
+	// +checklocks:mu
+	head int
+	// +checklocks:mu
+	count int
+	// +checklocks:mu
+	pendingBytes int
+	mu           sync.Mutex
+	// +checklocks:mu
+	closed bool
+}
+
+// Session is an established, non-ratcheting VTLS TLS 1.3 transport session
+// carrying a continuous 3-byte-framed byte stream across full 16 KiB TLS 1.3
+// ApplicationData records.
+type Session struct {
+	conn net.Conn
+
+	// Owned exclusively by writeLoop until writeDone closes.
+	sendCipher      *TrafficCipher
+	sentSinceRotate uint64
+	keyUpdateTarget uint64
+	sendRotations   atomic.Uint64
+
+	writeQueue vtlsWriteQueue
+	closeCh    chan struct{}
+	writeStop  chan struct{}
+	writeDone  chan struct{}
+	writeErrMu sync.Mutex
+	// +checklocks:writeErrMu
+	writeErr error
+
+	readMu sync.Mutex
+	// +checklocks:readMu
+	recvCipher *TrafficCipher
+	// +checklocks:readMu
+	rawBuf []byte
+	// +checklocks:readMu
+	rawOff int
+	// +checklocks:readMu
+	rawEnd int
+	// +checklocks:readMu
+	plainBuf []byte
+	// +checklocks:readMu
+	plainOff int
+	// +checklocks:readMu
+	plainEnd int
+
+	recvRotations    atomic.Uint64
+	closed           atomic.Bool
+	pendingKeyUpdate atomic.Bool
+	closeOnce        sync.Once
+}
+
+func nextKeyUpdateTarget() uint64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	span := uint64(maxKeyUpdateBytes - minKeyUpdateBytes)
+	return minKeyUpdateBytes + (binary.LittleEndian.Uint64(b[:]) % span)
+}
+
+func newSession(conn net.Conn, suite uint16, sendSecret, recvSecret [32]byte) (*Session, error) {
+	sendCipher, err := newTrafficCipher(suite, sendSecret)
+	if err != nil {
+		return nil, err
+	}
+	recvCipher, err := newTrafficCipher(suite, recvSecret)
+	if err != nil {
+		sendCipher.Wipe()
+		return nil, err
+	}
+	s := &Session{
+		conn:            conn,
+		sendCipher:      sendCipher,
+		keyUpdateTarget: nextKeyUpdateTarget(),
+		writeQueue: vtlsWriteQueue{
+			notify: make(chan struct{}, 1),
+		},
+		closeCh:    make(chan struct{}),
+		writeStop:  make(chan struct{}),
+		writeDone:  make(chan struct{}),
+		recvCipher: recvCipher,
+		rawBuf:     make([]byte, readBufferBytes),
+	}
+	go s.writeLoop()
+	return s, nil
+}
+
+// Conn returns the underlying TCP connection.
+func (s *Session) Conn() net.Conn { return s.conn }
+
+// RemoteAddr returns the remote TCP address.
+func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
+
+// LocalAddr returns the local TCP address.
+func (s *Session) LocalAddr() net.Addr { return s.conn.LocalAddr() }
+
+// SetReadDeadline sets the read deadline on the underlying TCP connection.
+func (s *Session) SetReadDeadline(t time.Time) error { return s.conn.SetReadDeadline(t) }
+
+// SetWriteDeadline sets the write deadline on the underlying TCP connection.
+func (s *Session) SetWriteDeadline(t time.Time) error { return s.conn.SetWriteDeadline(t) }
+
+func (s *Session) loadWriteErr() error {
+	s.writeErrMu.Lock()
+	err := s.writeErr
+	s.writeErrMu.Unlock()
+	return err
+}
+
+func (s *Session) storeWriteErr(err error) {
+	if err == nil {
+		return
+	}
+	s.writeErrMu.Lock()
+	if s.writeErr == nil {
+		s.writeErr = err
+	}
+	s.writeErrMu.Unlock()
+}
+
+// WriteFrame enqueues one inner frame onto the pipelined TLS 1.3 byte stream.
+func (s *Session) WriteFrame(frameType uint8, payload []byte) error {
+	return s.WriteFramePartsContext(context.Background(), frameType, payload, nil)
+}
+
+// WriteFrameContext enqueues one inner frame while honoring ctx cancellation
+// without tearing down the session on backpressure cancellation.
+func (s *Session) WriteFrameContext(ctx context.Context, frameType uint8, payload []byte) error {
+	return s.WriteFramePartsContext(ctx, frameType, payload, nil)
+}
+
+// WriteFramePartsContext concatenates part1 and part2 into one inner frame
+// directly inside a pooled slab lease (zero heap allocations in steady state).
+func (s *Session) WriteFramePartsContext(ctx context.Context, frameType uint8, part1, part2 []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		if werr := s.loadWriteErr(); werr != nil {
+			return werr
+		}
+		return ErrClosed
+	}
+	totalLen := len(part1) + len(part2)
+	if totalLen > maxAssembledFrame {
+		return ErrFrame
+	}
+	req, err := buildWriteReq(frameType, part1, part2, false)
+	if err != nil {
+		return err
+	}
+	return s.enqueueWrite(ctx, req)
+}
+
+// WriteFrameSync writes one inner frame and waits until writeLoop flushes it
+// to the underlying TCP connection. Used during handshake RouterInfo exchange.
+func (s *Session) WriteFrameSync(ctx context.Context, frameType uint8, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		if werr := s.loadWriteErr(); werr != nil {
+			return werr
+		}
+		return ErrClosed
+	}
+	if len(payload) > maxAssembledFrame {
+		return ErrFrame
+	}
+	req, err := buildWriteReq(frameType, payload, nil, true)
+	if err != nil {
+		return err
+	}
+	if err := s.enqueueWrite(ctx, req); err != nil {
+		return err
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-s.writeDone:
+		if werr := s.loadWriteErr(); werr != nil {
+			return werr
+		}
+		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func buildWriteReq(frameType uint8, part1, part2 []byte, flushSync bool) (vtlsWriteReq, error) {
+	totalLen := len(part1) + len(part2)
+	var done chan error
+	if flushSync {
+		done = make(chan error, 1)
+	}
+	if totalLen == 0 {
+		return vtlsWriteReq{
+			inline:    [frameHeaderLen]byte{frameType, 0, 0},
+			useInline: true,
+			flushSync: flushSync,
+			done:      done,
+		}, nil
+	}
+	wireLen := frameHeaderLen + totalLen
+	lease, ok := pool.AcquireLease(wireLen)
+	if !ok {
+		return vtlsWriteReq{}, ErrFrame
+	}
+	buf, ok := lease.Bytes(wireLen)
+	if !ok {
+		lease.Release()
+		return vtlsWriteReq{}, ErrFrame
+	}
+	buf[0] = frameType
+	binary.BigEndian.PutUint16(buf[1:3], uint16(totalLen))
+	n := copy(buf[frameHeaderLen:], part1)
+	copy(buf[frameHeaderLen+n:], part2)
+	return vtlsWriteReq{
+		lease:     lease,
+		n:         wireLen,
+		flushSync: flushSync,
+		done:      done,
+	}, nil
+}
+
+func (s *Session) closedWriteErr() error {
+	if werr := s.loadWriteErr(); werr != nil {
+		return werr
+	}
+	return ErrClosed
+}
+
+// +checklocks:q.mu
+func (q *vtlsWriteQueue) growLocked() {
+	if len(q.ring) == 0 {
+		q.ring = make([]vtlsWriteReq, initialWriteQueueCap)
+		q.head = 0
+		return
+	}
+	newCap := min(len(q.ring)*2, writeQueueCapacity)
+	grown := make([]vtlsWriteReq, newCap)
+	first := copy(grown, q.ring[q.head:])
+	if first < q.count {
+		copy(grown[first:], q.ring[:q.count-first])
+	}
+	clear(q.ring)
+	q.ring = grown
+	q.head = 0
+}
+
+func (s *Session) writeQueueLen() int {
+	q := &s.writeQueue
+	q.mu.Lock()
+	n := q.count
+	q.mu.Unlock()
+	return n
+}
+
+func (s *Session) writeQueueBytes() int {
+	q := &s.writeQueue
+	q.mu.Lock()
+	n := q.pendingBytes
+	q.mu.Unlock()
+	return n
+}
+
+func (s *Session) drainWriteQueue(err error) {
+	q := &s.writeQueue
+	q.mu.Lock()
+	q.closed = true
+	for q.count > 0 {
+		req := q.ring[q.head]
+		q.ring[q.head] = vtlsWriteReq{}
+		q.head = (q.head + 1) & (len(q.ring) - 1)
+		q.count--
+		req.release()
+		if req.done != nil {
+			req.done <- err
+		}
+	}
+	q.head = 0
+	q.pendingBytes = 0
+	q.ring = nil
+	if q.notFull != nil {
+		close(q.notFull)
+		q.notFull = nil
+	}
+	q.mu.Unlock()
+}
+
+func (s *Session) enqueueWrite(ctx context.Context, req vtlsWriteReq) error {
+	q := &s.writeQueue
+	reqBytes := req.queuedBytes()
+	for {
+		if s.closed.Load() {
+			req.release()
+			return s.closedWriteErr()
+		}
+		q.mu.Lock()
+		if q.closed || s.closed.Load() {
+			q.mu.Unlock()
+			req.release()
+			return s.closedWriteErr()
+		}
+		if q.count < writeQueueCapacity && q.pendingBytes+reqBytes <= writeQueueMaxBytes {
+			if q.count == len(q.ring) {
+				q.growLocked()
+			}
+			tail := (q.head + q.count) & (len(q.ring) - 1)
+			q.ring[tail] = req
+			wasEmpty := q.count == 0
+			q.count++
+			q.pendingBytes += reqBytes
+			q.mu.Unlock()
+			if wasEmpty {
+				select {
+				case q.notify <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		}
+		if q.notFull == nil {
+			q.notFull = make(chan struct{})
+		}
+		waitCh := q.notFull
+		q.mu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-s.closeCh:
+			req.release()
+			return s.closedWriteErr()
+		case <-s.writeStop:
+			req.release()
+			return s.closedWriteErr()
+		case <-ctx.Done():
+			req.release()
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *Session) popWriteReq() (vtlsWriteReq, bool) {
+	q := &s.writeQueue
+	for {
+		if s.closed.Load() {
+			return vtlsWriteReq{}, false
+		}
+		q.mu.Lock()
+		if q.count > 0 {
+			req := q.ring[q.head]
+			q.ring[q.head] = vtlsWriteReq{}
+			q.head = (q.head + 1) & (len(q.ring) - 1)
+			q.count--
+			q.pendingBytes -= req.queuedBytes()
+			if q.notFull != nil {
+				close(q.notFull)
+				q.notFull = nil
+			}
+			q.mu.Unlock()
+			return req, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return vtlsWriteReq{}, false
+		}
+		select {
+		case <-q.notify:
+		case <-s.closeCh:
+			return vtlsWriteReq{}, false
+		}
+	}
+}
+
+func (s *Session) tryPopWriteReq() (vtlsWriteReq, bool) {
+	if s.closed.Load() {
+		return vtlsWriteReq{}, false
+	}
+	q := &s.writeQueue
+	q.mu.Lock()
+	if q.count == 0 {
+		q.mu.Unlock()
+		return vtlsWriteReq{}, false
+	}
+	req := q.ring[q.head]
+	q.ring[q.head] = vtlsWriteReq{}
+	q.head = (q.head + 1) & (len(q.ring) - 1)
+	q.count--
+	q.pendingBytes -= req.queuedBytes()
+	if q.notFull != nil {
+		close(q.notFull)
+		q.notFull = nil
+	}
+	q.mu.Unlock()
+	return req, true
+}
+
+func (r *vtlsWriteReq) queuedBytes() int {
+	if r.useInline {
+		return frameHeaderLen
+	}
+	return r.n
+}
+
+func (r *vtlsWriteReq) release() {
+	if r.lease != nil {
+		r.lease.ReleaseSensitive()
+		r.lease = nil
+	}
+	clear(r.inline[:])
+	r.n = 0
+}
+
+// WriteKeepalive sends a zero-length keepalive frame inside a TLS 1.3 ApplicationData record.
+func (s *Session) WriteKeepalive() error {
+	return s.WriteFrame(FrameKeepalive, nil)
+}
+
+// RotateSendKey sends an RFC 8446 KeyUpdate handshake record and advances the
+// outbound traffic secret without DH ratcheting.
+func (s *Session) RotateSendKey(requestPeerUpdate bool) error {
+	if s.closed.Load() {
+		if werr := s.loadWriteErr(); werr != nil {
+			return werr
+		}
+		return ErrClosed
+	}
+	req := vtlsWriteReq{
+		keyUpdate:  true,
+		requestUpd: requestPeerUpdate,
+		done:       make(chan error, 1),
+	}
+	if err := s.enqueueWrite(context.Background(), req); err != nil {
+		return err
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-s.writeDone:
+		if werr := s.loadWriteErr(); werr != nil {
+			return werr
+		}
+		return ErrClosed
+	}
+}
+
+type vtlsWriterState struct {
+	s              *Session
+	wireBuf        []byte
+	recStart       int
+	plainLen       int
+	recordsInBatch int
+}
+
+func (w *vtlsWriterState) sealCurrentRecord() error {
+	if w.plainLen == 0 {
+		return nil
+	}
+	rec, err := w.s.sendCipher.SealRecordInPlace(w.wireBuf[w.recStart:], w.plainLen, veil.TLSRecordApplicationData)
+	if err != nil {
+		return err
+	}
+	w.recStart += len(rec)
+	w.s.sentSinceRotate += uint64(w.plainLen)
+	w.plainLen = 0
+	w.recordsInBatch++
+	return nil
+}
+
+func (w *vtlsWriterState) flushWire() error {
+	if err := w.sealCurrentRecord(); err != nil {
+		return err
+	}
+	if w.recStart == 0 {
+		return nil
+	}
+	err := writeAll(w.s.conn, w.wireBuf[:w.recStart])
+	w.recStart = 0
+	w.recordsInBatch = 0
+	return err
+}
+
+func (w *vtlsWriterState) sendKeyUpdate(requestPeerUpdate bool) error {
+	if err := w.flushWire(); err != nil {
+		return err
+	}
+	msg := veil.BuildKeyUpdate(requestPeerUpdate)
+	sealed, err := w.s.sendCipher.SealRecord(w.wireBuf[:0], veil.TLSRecordHandshake, msg, 0)
+	if err != nil {
+		return err
+	}
+	if err = writeAll(w.s.conn, sealed); err != nil {
+		return err
+	}
+	if err = w.s.sendCipher.Rotate(); err != nil {
+		return err
+	}
+	w.s.sentSinceRotate = 0
+	w.s.keyUpdateTarget = nextKeyUpdateTarget()
+	w.s.sendRotations.Add(1)
+	return nil
+}
+
+func (w *vtlsWriterState) appendStream(data []byte) error {
+	for len(data) > 0 {
+		if w.plainLen == 0 && w.recStart+maxTLSRecordWire > len(w.wireBuf) {
+			if err := w.flushWire(); err != nil {
+				return err
+			}
+		}
+		space := maxAppRecordPayload - w.plainLen
+		n := copy(w.wireBuf[w.recStart+tlsRecordHeaderLen+w.plainLen:w.recStart+tlsRecordHeaderLen+maxAppRecordPayload], data)
+		w.plainLen += n
+		data = data[n:]
+		if n < space {
+			continue
+		}
+		if err := w.sealCurrentRecord(); err != nil {
+			return err
+		}
+		if w.recordsInBatch < maxBatchRecords && w.recStart+maxTLSRecordWire <= len(w.wireBuf) {
+			continue
+		}
+		if err := w.flushWire(); err != nil {
+			return err
+		}
+		if w.s.sentSinceRotate >= w.s.keyUpdateTarget {
+			if err := w.sendKeyUpdate(false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (w *vtlsWriterState) failLoop(err error, pendingDone chan error) {
+	w.s.storeWriteErr(err)
+	w.s.closed.Store(true)
+	_ = w.s.conn.Close()
+	if pendingDone != nil {
+		pendingDone <- err
+	}
+}
+
+func (w *vtlsWriterState) processReq(req vtlsWriteReq) error {
+	if req.keyUpdate {
+		err := w.sendKeyUpdate(req.requestUpd)
+		if err != nil {
+			w.failLoop(err, req.done)
+			return err
+		}
+		if req.done != nil {
+			req.done <- nil
+		}
+		return nil
+	}
+	var data []byte
+	if req.useInline {
+		data = req.inline[:]
+	} else if req.lease != nil {
+		var ok bool
+		data, ok = req.lease.Bytes(req.n)
+		if !ok {
+			req.release()
+			if req.done != nil {
+				req.done <- ErrFrame
+			}
+			return nil
+		}
+	}
+	err := w.appendStream(data)
+	req.release()
+	if err != nil {
+		w.failLoop(err, req.done)
+		return err
+	}
+	if !req.flushSync {
+		return nil
+	}
+	if err = w.flushWire(); err != nil {
+		w.failLoop(err, req.done)
+		return err
+	}
+	if req.done != nil {
+		req.done <- nil
+	}
+	return nil
+}
+
+func (w *vtlsWriterState) runBurst(first vtlsWriteReq) error {
+	if w.s.pendingKeyUpdate.Swap(false) {
+		if err := w.sendKeyUpdate(false); err != nil {
+			first.release()
+			w.failLoop(err, first.done)
+			return err
+		}
+	}
+	if err := w.processReq(first); err != nil {
+		return err
+	}
+	for {
+		next, ok := w.s.tryPopWriteReq()
+		if !ok {
+			break
+		}
+		if err := w.processReq(next); err != nil {
+			return err
+		}
+		if w.recordsInBatch >= maxBatchRecords || w.recStart+maxTLSRecordWire > len(w.wireBuf) {
+			if err := w.flushWire(); err != nil {
+				w.failLoop(err, nil)
+				return err
+			}
+			if w.s.sentSinceRotate >= w.s.keyUpdateTarget {
+				if err := w.sendKeyUpdate(false); err != nil {
+					w.failLoop(err, nil)
+					return err
+				}
+			}
+		}
+	}
+	if err := w.flushWire(); err != nil {
+		w.failLoop(err, nil)
+		return err
+	}
+	if w.s.sentSinceRotate >= w.s.keyUpdateTarget {
+		if err := w.sendKeyUpdate(false); err != nil {
+			w.failLoop(err, nil)
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Session) writeLoop() {
+	defer func() {
+		s.closed.Store(true)
+		close(s.writeStop)
+		s.drainWriteQueue(s.closedWriteErr())
+		close(s.writeDone)
+	}()
+
+	w := vtlsWriterState{s: s}
+	for {
+		first, ok := s.popWriteReq()
+		if !ok {
+			return
+		}
+		wireLease, ok := pool.AcquireLease(wireBufPoolBytes)
+		if !ok {
+			first.release()
+			w.failLoop(ErrFrame, first.done)
+			return
+		}
+		wireBuf, ok := wireLease.Bytes(wireBufPoolBytes)
+		if !ok {
+			wireLease.ReleaseSensitive()
+			first.release()
+			w.failLoop(ErrFrame, first.done)
+			return
+		}
+		w.wireBuf = wireBuf
+		w.recStart = 0
+		w.plainLen = 0
+		w.recordsInBatch = 0
+
+		err := w.runBurst(first)
+		w.wireBuf = nil
+		wireLease.ReleaseSensitive()
+		if err != nil {
+			return
+		}
+	}
+}
+
+// ReadFrames invokes handler for each received inner frame until handler
+// returns a non-nil error or the session closes. The payload slice passed to
+// handler is backed by a pooled lease and is valid only for the duration of the
+// callback.
+func (s *Session) ReadFrames(handler func(frameType uint8, payload []byte) error) error {
+	for {
+		s.readMu.Lock()
+		ft, payload, lease, err := s.nextFrameViewLocked(true)
+		s.readMu.Unlock()
+		if err != nil {
+			return err
+		}
+		if err := callVTLSFrameHandler(handler, ft, payload, lease); err != nil {
+			return err
+		}
+	}
+}
+
+func callVTLSFrameHandler(handler func(uint8, []byte) error, ft uint8, payload []byte, lease *pool.Lease) error {
+	if lease == nil {
+		return handler(ft, payload)
+	}
+	defer lease.ReleaseSensitive()
+	return handler(ft, payload)
+}
+
+// ReadFrame reads the next complete inner frame, returning an owned payload copy
+// and transparently handling RFC 8446 KeyUpdate records.
+func (s *Session) ReadFrame() (frameType uint8, payload []byte, err error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	ft, view, lease, err := s.nextFrameViewLocked(false)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(view) == 0 {
+		if lease != nil {
+			lease.ReleaseSensitive()
+		}
+		return ft, nil, nil
+	}
+	owned := make([]byte, len(view))
+	copy(owned, view)
+	if lease != nil {
+		lease.ReleaseSensitive()
+	}
+	return ft, owned, nil
+}
+
+// +checklocks:s.readMu
+func (s *Session) nextFrameViewLocked(detach bool) (uint8, []byte, *pool.Lease, error) {
+	for {
+		if s.closed.Load() {
+			return 0, nil, nil, ErrClosed
+		}
+		if s.plainOff == s.plainEnd {
+			if err := s.readNextAppRecordLocked(); err != nil {
+				return 0, nil, nil, err
+			}
+		}
+		avail := s.plainEnd - s.plainOff
+		if avail >= frameHeaderLen {
+			ft := s.plainBuf[s.plainOff]
+			flen := int(binary.BigEndian.Uint16(s.plainBuf[s.plainOff+1 : s.plainOff+3]))
+			if avail >= frameHeaderLen+flen {
+				payload := s.plainBuf[s.plainOff+frameHeaderLen : s.plainOff+frameHeaderLen+flen]
+				s.plainOff += frameHeaderLen + flen
+				if ft == FrameKeepalive {
+					continue
+				}
+				if flen == 0 {
+					return ft, nil, nil, nil
+				}
+				if !detach {
+					return ft, payload, nil, nil
+				}
+				lease, dst, ok := acquireAssembleLease(flen)
+				if !ok {
+					return 0, nil, nil, ErrFrame
+				}
+				copy(dst, payload)
+				return ft, dst[:flen:flen], lease, nil
+			}
+			// Frame payload crosses TLS record boundary; borrow a pooled slab only for this frame.
+			s.plainOff += frameHeaderLen
+			lease, dst, ok := acquireAssembleLease(flen)
+			if !ok {
+				return 0, nil, nil, ErrFrame
+			}
+			copied := copy(dst, s.plainBuf[s.plainOff:s.plainEnd])
+			s.plainOff = s.plainEnd
+			if err := s.readStreamBytesLocked(dst[copied:flen]); err != nil {
+				lease.ReleaseSensitive()
+				return 0, nil, nil, err
+			}
+			if ft == FrameKeepalive {
+				lease.ReleaseSensitive()
+				continue
+			}
+			return ft, dst[:flen:flen], lease, nil
+		}
+
+		// 3-byte frame header spans a TLS record boundary.
+		var hdr [frameHeaderLen]byte
+		if err := s.readStreamBytesLocked(hdr[:]); err != nil {
+			return 0, nil, nil, err
+		}
+		ft := hdr[0]
+		flen := int(binary.BigEndian.Uint16(hdr[1:3]))
+		if flen == 0 {
+			if ft == FrameKeepalive {
+				continue
+			}
+			return ft, nil, nil, nil
+		}
+		lease, dst, ok := acquireAssembleLease(flen)
+		if !ok {
+			return 0, nil, nil, ErrFrame
+		}
+		if err := s.readStreamBytesLocked(dst[:flen]); err != nil {
+			lease.ReleaseSensitive()
+			return 0, nil, nil, err
+		}
+		if ft == FrameKeepalive {
+			lease.ReleaseSensitive()
+			continue
+		}
+		return ft, dst[:flen:flen], lease, nil
+	}
+}
+
+func acquireAssembleLease(n int) (*pool.Lease, []byte, bool) {
+	lease, ok := pool.AcquireLease(n)
+	if !ok {
+		return nil, nil, false
+	}
+	dst, ok := lease.Bytes(n)
+	if !ok {
+		lease.Release()
+		return nil, nil, false
+	}
+	return lease, dst, true
+}
+
+// +checklocks:s.readMu
+func (s *Session) readStreamBytesLocked(dst []byte) error {
+	for len(dst) > 0 {
+		if s.plainOff == s.plainEnd {
+			if err := s.readNextAppRecordLocked(); err != nil {
+				return err
+			}
+		}
+		n := copy(dst, s.plainBuf[s.plainOff:s.plainEnd])
+		s.plainOff += n
+		dst = dst[n:]
+	}
+	return nil
+}
+
+// +checklocks:s.readMu
+func (s *Session) readNextAppRecordLocked() error {
+	for {
+		header, raw, err := s.readRawTLSRecordLocked()
+		if err != nil {
+			return err
+		}
+		innerType, plain, openErr := s.recvCipher.OpenRecord(header, raw)
+		if openErr != nil {
+			return openErr
+		}
+		switch innerType {
+		case veil.TLSRecordHandshake:
+			if err := s.handleInboundHandshakeLocked(plain); err != nil {
+				return err
+			}
+		case veil.TLSRecordAlert:
+			return ErrClosed
+		case veil.TLSRecordApplicationData:
+			if len(plain) == 0 {
+				continue
+			}
+			s.plainBuf = plain
+			s.plainOff = 0
+			s.plainEnd = len(plain)
+			return nil
+		default:
+			return ErrFrame
+		}
+	}
+}
+
+// +checklocks:s.readMu
+func (s *Session) readRawTLSRecordLocked() (header [tlsRecordHeaderLen]byte, payload []byte, err error) {
+	if s.rawEnd-s.rawOff < tlsRecordHeaderLen {
+		if err = s.fillRawLocked(tlsRecordHeaderLen); err != nil {
+			return header, nil, err
+		}
+	}
+	copy(header[:], s.rawBuf[s.rawOff:s.rawOff+tlsRecordHeaderLen])
+	length := int(binary.BigEndian.Uint16(header[3:5]))
+	if length == 0 || length > maxRecordCiphertext {
+		return header, nil, ErrRecord
+	}
+	need := tlsRecordHeaderLen + length
+	if s.rawEnd-s.rawOff < need {
+		if err = s.fillRawLocked(need); err != nil {
+			return header, nil, err
+		}
+	}
+	payload = s.rawBuf[s.rawOff+tlsRecordHeaderLen : s.rawOff+need]
+	s.rawOff += need
+	if s.rawOff == s.rawEnd {
+		s.rawOff = 0
+		s.rawEnd = 0
+	}
+	return header, payload, nil
+}
+
+// +checklocks:s.readMu
+func (s *Session) fillRawLocked(minBytes int) error {
+	if len(s.rawBuf)-s.rawOff < minBytes {
+		if s.rawOff > 0 {
+			remaining := s.rawEnd - s.rawOff
+			copy(s.rawBuf[:remaining], s.rawBuf[s.rawOff:s.rawEnd])
+			clear(s.rawBuf[remaining:s.rawEnd])
+			s.rawOff = 0
+			s.rawEnd = remaining
+		}
+		if len(s.rawBuf) < minBytes {
+			grown := make([]byte, max(minBytes, readBufferBytes))
+			copy(grown, s.rawBuf[:s.rawEnd])
+			clear(s.rawBuf)
+			s.rawBuf = grown
+		}
+	}
+	for s.rawEnd-s.rawOff < minBytes {
+		n, err := s.conn.Read(s.rawBuf[s.rawEnd:])
+		if n > 0 {
+			s.rawEnd += n
+		}
+		if err != nil {
+			if s.rawEnd-s.rawOff >= minBytes {
+				return nil
+			}
+			if errors.Is(err, io.EOF) && s.rawEnd-s.rawOff > 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// +checklocks:s.readMu
+func (s *Session) handleInboundHandshakeLocked(plain []byte) error {
+	msgType, raw, rest, ok, err := veil.NextHandshakeMessage(plain)
+	if err != nil || !ok || len(rest) != 0 {
+		return ErrRecord
+	}
+	if msgType != veil.TLSHandshakeKeyUpdate || len(raw) != 5 || raw[4] > 1 {
+		return ErrRecord
+	}
+	if err = s.recvCipher.Rotate(); err != nil {
+		return err
+	}
+	s.recvRotations.Add(1)
+	if raw[4] == 1 {
+		// Defer reciprocal KeyUpdate to the next outbound write so the read
+		// loop can never deadlock against a peer whose write buffer is full.
+		s.pendingKeyUpdate.Store(true)
+	}
+	return nil
+}
+
+// KeyRotationCounts returns (sendRotations, recvRotations) for observability and testing.
+func (s *Session) KeyRotationCounts() (sendCount, recvCount uint64) {
+	return s.sendRotations.Load(), s.recvRotations.Load()
+}
+
+// Close closes the underlying TCP connection, stops the writer loop, and wipes
+// traffic keys and buffered receive plaintext.
+func (s *Session) Close() error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		close(s.closeCh)
+		closeErr = s.conn.Close()
+		<-s.writeDone
+		s.sendCipher.Wipe()
+		s.readMu.Lock()
+		s.recvCipher.Wipe()
+		clear(s.rawBuf)
+		s.plainBuf = nil
+		s.plainOff = 0
+		s.plainEnd = 0
+		s.rawOff = 0
+		s.rawEnd = 0
+		s.readMu.Unlock()
+	})
+	return closeErr
+}

@@ -1,0 +1,748 @@
+package veil
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"net"
+	"reflect"
+	"testing"
+	"time"
+)
+
+func TestDefaultSNIDatabaseInvariants(t *testing.T) {
+	db := DefaultSNIDatabase()
+	if len(db) < 40 {
+		t.Fatalf("DefaultSNIDatabase len = %d, want >= 40 expanded entries", len(db))
+	}
+	seen := make(map[string]bool, len(db))
+	var classesSeen SNIClassMask
+	var hasMITMBypass, hasVendorBucket, hasQUIC bool
+	for i, profile := range db {
+		if profile.SlotID != uint16(i) {
+			t.Fatalf("entry %d (%q) SlotID = %d, want contiguous append-only index %d", i, profile.Host, profile.SlotID, i)
+		}
+		if profile.AddedInVersion == 0 || profile.AddedInVersion > SNIDBVersion {
+			t.Fatalf("entry %q invalid AddedInVersion=%d", profile.Host, profile.AddedInVersion)
+		}
+		hasIdentity := profile.Host != "" && profile.FallbackAddr != "" && len(profile.ALPN) > 0
+		hasPolicy := profile.Weight > 0 && profile.Class != 0 && profile.Provider != 0
+		if !hasIdentity || !hasPolicy {
+			t.Fatalf("incomplete SNI profile: %+v", profile)
+		}
+		if seen[profile.Host] {
+			t.Fatalf("duplicate SNI host %q", profile.Host)
+		}
+		seen[profile.Host] = true
+		classesSeen |= profile.Class
+		if profile.LikelyBypassMITM() {
+			hasMITMBypass = true
+		}
+		if profile.Flags&FlagVendorReadOnlyBucket != 0 {
+			hasVendorBucket = true
+		}
+		if profile.SupportsQUIC() {
+			hasQUIC = true
+		}
+		// O(1) lookups by host and slot must match.
+		byHost, ok := LookupSNIProfile(profile.Host)
+		if !ok || byHost.SlotID != profile.SlotID {
+			t.Fatalf("LookupSNIProfile(%q) mismatch: ok=%t got=%+v", profile.Host, ok, byHost)
+		}
+		bySlot, ok := LookupSNISlot(profile.SlotID)
+		if !ok || bySlot.Host != profile.Host {
+			t.Fatalf("LookupSNISlot(%d) mismatch: ok=%t got=%+v", profile.SlotID, ok, bySlot)
+		}
+	}
+	if classesSeen != ClassAll || !hasMITMBypass || !hasVendorBucket || !hasQUIC {
+		t.Fatalf("missing expected coverage: classes=0x%x mitm=%t vendorBucket=%t quic=%t",
+			classesSeen, hasMITMBypass, hasVendorBucket, hasQUIC)
+	}
+}
+
+func TestSNIBitsetVersioningAutoPinAndMITMBypass(t *testing.T) {
+	// 1. Slot bitset hex round-trip and forward-compatibility with extra bytes.
+	var bs SNISlotBitset
+	bs.Set(0)
+	bs.Set(10)
+	bs.Set(48)
+	encoded := bs.FormatHex()
+	decoded, err := ParseSNISlotBitset(encoded)
+	if err != nil || decoded != bs || decoded.Count() != 3 {
+		t.Fatalf("bitsets mismatch: encoded=%q decoded=%v err=%v", encoded, decoded, err)
+	}
+	// Extra future version bytes (> 16 bytes) must decode safely ignoring >=128.
+	future, err := ParseSNISlotBitset(encoded + "0000000000000000000000ff")
+	if err != nil || !future.Has(0) || !future.Has(10) || !future.Has(48) {
+		t.Fatalf("forward-compat bitset parse failed: %v err=%v", future, err)
+	}
+
+	// 2. AutoPinServerPolicy deterministically pins 1 class + <=4 hosts + 1 fixed FallbackAddr.
+	seed := [32]byte{0x42, 0x11, 0x99}
+	vtlsPin := AutoPinServerPolicy(seed, TransportVTLS, 0)
+	if vtlsPin.DBVersion != SNIDBVersion || vtlsPin.Classes == 0 || vtlsPin.Slots.Count() == 0 || vtlsPin.Slots.Count() > 4 || vtlsPin.FallbackAddr == "" {
+		t.Fatalf("invalid VTLS auto-pin: %+v", vtlsPin)
+	}
+	if vtlsPin.Classes&ClassPinnedEnterprise != 0 {
+		t.Fatalf("auto-pin must not include ClassPinnedEnterprise by default: %+v", vtlsPin)
+	}
+	// Repeating with the same seed is deterministic.
+	if again := AutoPinServerPolicy(seed, TransportVTLS, 0); again.Classes != vtlsPin.Classes || again.Slots != vtlsPin.Slots || again.FallbackAddr != vtlsPin.FallbackAddr {
+		t.Fatalf("auto-pin not deterministic: first=%+v second=%+v", vtlsPin, again)
+	}
+	// Strict fallback never dials an arbitrary probed SNI outside the pinned FallbackAddr.
+	if got := vtlsPin.ResolveFallbackAddr("evil.attacker.example", TransportVTLS); got != vtlsPin.FallbackAddr {
+		t.Fatalf("ResolveFallbackAddr(unapproved) = %q, want pinned %q", got, vtlsPin.FallbackAddr)
+	}
+	vquicPin := AutoPinServerPolicy(seed, TransportVQUIC, 0)
+	if vquicPin.Slots.Count() == 0 || vquicPin.FallbackAddr == "" {
+		t.Fatalf("invalid VQUIC auto-pin: %+v", vquicPin)
+	}
+
+	// 3. One-shot MITM bypass promotion selects a FlagLikelyBypassMITM host once.
+	picker := NewSNIPicker(SNIPickerConfig{
+		LocalSeed:       [32]byte{7, 7, 7},
+		AllowMITMBypass: true,
+	})
+	peer := [32]byte{0xaa, 0xbb}
+	now := time.Date(2026, 11, 29, 15, 0, 0, 0, time.UTC)
+	picker.ReportMITMSuspected(peer, TransportVTLS, "www.ietf.org", now)
+	bypassPick, ok := picker.Pick(SNIPickRequest{Peer: peer, Transport: TransportVTLS, Now: now.Add(time.Second)})
+	if !ok || !bypassPick.LikelyBypassMITM() {
+		t.Fatalf("one-shot MITM bypass did not pick LikelyBypassMITM host: %+v ok=%t", bypassPick, ok)
+	}
+}
+
+func TestFallbackLimiterTwoGearAndUDPAmplification(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	policy := DefaultFallbackPolicy()
+	policy.BurstBytes = 1024
+	policy.SlowRateBytesPerSec = 10_000
+	policy.HardMaxBytes = 12_000
+	policy.MaxDuration = 10 * time.Second
+	policy.MaxConcurrentPerSubnet = 2
+	limiter := NewFallbackLimiter(policy, func() time.Time { return now })
+
+	addr1 := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 50001}
+	addr2 := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 50002}
+	addr3 := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 30), Port: 50003}
+	rel1, ok1 := limiter.Acquire(addr1)
+	rel2, ok2 := limiter.Acquire(addr2)
+	_, ok3 := limiter.Acquire(addr3) // same /24 subnet exceeds MaxConcurrentPerSubnet=2
+	if !ok1 || !ok2 || ok3 {
+		t.Fatalf("per-subnet concurrency = (%t,%t,%t), want (true,true,false)", ok1, ok2, ok3)
+	}
+	rel1()
+	rel2()
+
+	// Gear 1 passes BurstBytes immediately; Gear 2 paces excess; exceeding HardMaxBytes stops with ErrFallbackBudgetEnd.
+	flow := limiter.NewFlow()
+	if n, err := flow.AllowTransfer(t.Context(), 1024); err != nil || n != 1024 {
+		t.Fatalf("Gear-1 burst = (%d, %v), want (1024, nil)", n, err)
+	}
+	if n, err := flow.AllowTransfer(t.Context(), 10_000); err != nil || n != 10_000 {
+		t.Fatalf("Gear-2 initial bucket = (%d, %v), want (10000, nil)", n, err)
+	}
+	// Remaining hard budget is 976 bytes (~97ms Gear-2 pacing).
+	if n, err := flow.AllowTransfer(t.Context(), 2000); err != nil || n != 976 {
+		t.Fatalf("capped remaining = (%d, %v), want (976, nil)", n, err)
+	}
+	if _, err := flow.AllowTransfer(t.Context(), 1); !errors.Is(err, ErrFallbackBudgetEnd) {
+		t.Fatalf("over HardMaxBytes err = %v, want ErrFallbackBudgetEnd", err)
+	}
+
+	// UDP anti-amplification blocks tx > 3*rx.
+	udpFlow := limiter.NewFlow()
+	if !udpFlow.RecordUDPInbound(100) {
+		t.Fatal("RecordUDPInbound failed")
+	}
+	if _, ok := udpFlow.AllowUDPOutbound(250); !ok {
+		t.Fatal("250B <= 300B amplification limit should be allowed")
+	}
+	if _, ok := udpFlow.AllowUDPOutbound(100); ok {
+		t.Fatal("350B > 300B amplification limit should be rejected")
+	}
+}
+
+func TestSNIPickerSessionAffinityCooldownAndDiurnalTiming(t *testing.T) {
+	picker := NewSNIPicker(SNIPickerConfig{
+		LocalSeed:  [32]byte{1, 2, 3, 4},
+		MaxEntries: 4,
+	})
+	peer := [32]byte{9, 8, 7}
+	now := time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+
+	first, ok := picker.Pick(SNIPickRequest{Peer: peer, Transport: TransportVTLS, Now: now})
+	if !ok {
+		t.Fatal("Pick(VTLS) returned false")
+	}
+	// Within affinity TTL, repeated dials to the same peer stick to the same SNI.
+	second, ok := picker.Pick(SNIPickRequest{Peer: peer, Transport: TransportVTLS, Now: now.Add(5 * time.Minute)})
+	if !ok || second.Host != first.Host {
+		t.Fatalf("session affinity broken: first=%q second=%q", first.Host, second.Host)
+	}
+
+	// Failure places the SNI on cooldown and forces rotation to a different host.
+	picker.ReportFailure(peer, TransportVTLS, first.Host, now.Add(6*time.Minute))
+	rotated, ok := picker.Pick(SNIPickRequest{Peer: peer, Transport: TransportVTLS, Now: now.Add(6*time.Minute + time.Second)})
+	if !ok || rotated.Host == first.Host {
+		t.Fatalf("ReportFailure did not rotate away from %q: got %q", first.Host, rotated.Host)
+	}
+
+	// VQUIC picks strictly QUIC-capable profiles.
+	for i := range byte(32) {
+		var p [32]byte
+		p[0] = i
+		profile, picked := picker.Pick(SNIPickRequest{Peer: p, Transport: TransportVQUIC, Now: now})
+		if !picked || !profile.SupportsQUIC() {
+			t.Fatalf("VQUIC peer %d picked non-QUIC profile: %+v", i, profile)
+		}
+	}
+
+	// Peer-advertised SNI allowlist (including custom operator domains) is respected.
+	custom, ok := picker.Pick(SNIPickRequest{
+		Peer:        peer,
+		Transport:   TransportVQUIC,
+		AllowedSNIs: []string{"status.example.internal"},
+		Now:         now,
+	})
+	if !ok || custom.Host != "status.example.internal" || !custom.SupportsQUIC() {
+		t.Fatalf("custom AllowedSNIs pick = %+v, ok=%t", custom, ok)
+	}
+
+	// Neutral DeniedProviders bitset filters any provider symmetrically (no provider privilege).
+	noGoogle := NewSNIPicker(SNIPickerConfig{LocalSeed: [32]byte{5}, DeniedProviders: ProviderGoogle})
+	for i := range byte(32) {
+		var p [32]byte
+		p[0] = i
+		profile, picked := noGoogle.Pick(SNIPickRequest{Peer: p, Transport: TransportVQUIC, Now: now})
+		if !picked || profile.Provider&ProviderGoogle != 0 {
+			t.Fatalf("DeniedProviders(Google) picked Google host %q", profile.Host)
+		}
+	}
+	noApple := NewSNIPicker(SNIPickerConfig{LocalSeed: [32]byte{5}, DeniedProviders: ProviderApple})
+	for i := range byte(32) {
+		var p [32]byte
+		p[0] = i
+		profile, picked := noApple.Pick(SNIPickRequest{Peer: p, Transport: TransportVTLS, Now: now})
+		if !picked || profile.Provider&ProviderApple != 0 {
+			t.Fatalf("DeniedProviders(Apple) picked Apple host %q", profile.Host)
+		}
+	}
+
+	// Peer bitset negotiation respects PeerClasses and PeerSlots.
+	msOnly, ok := picker.Pick(SNIPickRequest{
+		Peer:          [32]byte{0x55},
+		Transport:     TransportVTLS,
+		PeerDBVersion: SNIDBVersion,
+		PeerClasses:   ClassUpdateMS,
+		Now:           now,
+	})
+	if !ok || msOnly.Class != ClassUpdateMS {
+		t.Fatalf("PeerClasses(ClassUpdateMS) picked %+v ok=%t", msOnly, ok)
+	}
+
+	// Diurnal timing: evening peak window increases Apple Music frequency vs 03:00 off-peak.
+	countAppleMusic := func(hour int) int {
+		at := time.Date(2026, 11, 29, hour, 0, 0, 0, time.UTC)
+		hits := 0
+		for i := range 200 {
+			var p [32]byte
+			binary.BigEndian.PutUint32(p[:4], uint32(i+1))
+			profile, ok := PickSNI(SNIPickRequest{Peer: p, Transport: TransportVTLS, Now: at}, [32]byte{7}, 0)
+			if ok && profile.Cohort == "apple-music" {
+				hits++
+			}
+		}
+		return hits
+	}
+	peakHits := countAppleMusic(19)
+	offPeakHits := countAppleMusic(3)
+	if peakHits <= offPeakHits {
+		t.Fatalf("diurnal peak weighting ineffective: peak(19:00)=%d offPeak(03:00)=%d", peakHits, offPeakHits)
+	}
+}
+
+func TestAuthTokenSealOpenValidationAndReplayRing(t *testing.T) {
+	serverPriv, err := GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPriv, err := GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := ParseShortID("0a1b2c3d4e5f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := FormatShortID(shortID); got != "0a1b2c3d4e5f" {
+		t.Fatalf("FormatShortID = %q, want 0a1b2c3d4e5f", got)
+	}
+
+	now := time.Unix(1_750_000_000, 0).UTC()
+	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	aad := append(append([]byte(nil), salt...), []byte("fonts.gstatic.com")...)
+	claims := AuthClaims{
+		Version:   ProtocolVersion,
+		Flags:     AuthFlagFastPath,
+		NetworkID: 77,
+		Mode:      1,
+		Timestamp: uint32(now.Unix()),
+		ShortID:   shortID,
+	}
+
+	token, clientAuthKey, err := SealAuthToken(clientPriv, serverPriv.PublicKey(), salt, aad, LabelVQUICAuth, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, serverAuthKey, err := OpenAuthToken(serverPriv, clientPriv.PublicKey().Bytes(), salt, aad, LabelVQUICAuth, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened != claims || clientAuthKey != serverAuthKey {
+		t.Fatalf("opened=%+v want=%+v authKeyMatch=%t", opened, claims, clientAuthKey == serverAuthKey)
+	}
+	if err := ValidateAuthClaims(opened, 77, shortID, now.Add(30*time.Second)); err != nil {
+		t.Fatalf("ValidateAuthClaims valid skew: %v", err)
+	}
+	if err := ValidateAuthClaims(opened, 77, shortID, now.Add(MaxClockSkew+time.Second)); !errors.Is(err, ErrClockSkew) {
+		t.Fatalf("ValidateAuthClaims expired skew = %v, want ErrClockSkew", err)
+	}
+	if err := ValidateAuthClaims(opened, 2, shortID, now); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("ValidateAuthClaims wrong netId = %v, want ErrAuthFailed", err)
+	}
+
+	// Tampering with salt (DCID) must reject authentication.
+	tamperedSalt := append([]byte(nil), salt...)
+	tamperedSalt[0] ^= 0xff
+	if _, _, err := OpenAuthToken(serverPriv, clientPriv.PublicKey().Bytes(), tamperedSalt, aad, LabelVQUICAuth, token); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("tampered salt err = %v, want ErrAuthFailed", err)
+	}
+
+	// Replay ring rejects duplicate within TTL and admits again after expiry.
+	ring := NewReplayRing()
+	digest := ReplayDigest(clientPriv.PublicKey().Bytes(), token)
+	if !ring.CheckAndRecord(digest, now) {
+		t.Fatal("first digest rejected")
+	}
+	if ring.CheckAndRecord(digest, now.Add(10*time.Second)) {
+		t.Fatal("duplicate digest accepted within TTL")
+	}
+	if !ring.CheckAndRecord(digest, now.Add(ReplayWindowTTL+time.Second)) {
+		t.Fatal("expired digest rejected after TTL")
+	}
+}
+
+func TestTLS13ClientHelloServerHelloCertAndKeySchedule(t *testing.T) {
+	clientPriv, err := GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverPriv, err := GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var random [32]byte
+	var sessID [32]byte
+	_, _ = rand.Read(random[:])
+	_, _ = rand.Read(sessID[:])
+	var clientKey [32]byte
+	copy(clientKey[:], clientPriv.PublicKey().Bytes())
+
+	// 1. VTLS ClientHello (32B legacy_session_id, no QUIC transport params).
+	chVTLS, err := BuildClientHello(ClientHelloParams{
+		SNI:             "swcdn.apple.com",
+		ALPN:            []string{"http/1.1"},
+		Random:          random,
+		LegacySessionID: sessID[:],
+		KeyShareX25519:  clientKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedVTLS, err := ParseClientHello(chVTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedVTLS.SNI != "swcdn.apple.com" || !parsedVTLS.SupportsTLS13 || !parsedVTLS.HasKeyShareX25519 ||
+		parsedVTLS.KeyShareX25519 != clientKey || !bytes.Equal(parsedVTLS.LegacySessionID, sessID[:]) {
+		t.Fatalf("parsed VTLS ClientHello = %+v", parsedVTLS)
+	}
+
+	// 2. VQUIC ClientHello (0B legacy_session_id per RFC 9001 Section 8.4 + QUIC params).
+	quicParams := []byte{0x01, 0x02, 0x40, 0x64}
+	chVQUIC, err := BuildClientHello(ClientHelloParams{
+		SNI:                 "fonts.gstatic.com",
+		ALPN:                []string{"h3"},
+		Random:              random,
+		LegacySessionID:     nil,
+		KeyShareX25519:      clientKey,
+		QUICTransportParams: quicParams,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedVQUIC, err := ParseClientHello(chVQUIC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsedVQUIC.LegacySessionID) != 0 || !bytes.Equal(parsedVQUIC.QUICTransportParams, quicParams) || parsedVQUIC.Random != random {
+		t.Fatalf("parsed VQUIC ClientHello violates RFC 9001 layout: %+v", parsedVQUIC)
+	}
+	if !parsedVTLS.SupportsAES128GCM || !parsedVTLS.SupportsChaCha20 || !parsedVQUIC.SupportsAES128GCM || !parsedVQUIC.SupportsChaCha20 {
+		t.Fatalf("Chrome ClientHello missing expected TLS 1.3 cipher suites: vtls=%+v vquic=%+v", parsedVTLS, parsedVQUIC)
+	}
+	if len(chVTLS) < 512 {
+		t.Fatalf("Chrome TCP ClientHello len = %d, want >= 512 (F5 padding applied)", len(chVTLS))
+	}
+	if len(chVQUIC) > 900 {
+		t.Fatalf("Chrome QUIC ClientHello len = %d, want compact <= 900B to fit inside 1200B QUIC Initial", len(chVQUIC))
+	}
+	// Verify per-connection random GREASE + extension permutation produce distinct ClientHello encodings.
+	chVTLS2, err := BuildClientHello(ClientHelloParams{
+		SNI:             "swcdn.apple.com",
+		ALPN:            []string{"h2", "http/1.1"},
+		Random:          random,
+		LegacySessionID: sessID[:],
+		KeyShareX25519:  clientKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(chVTLS, chVTLS2) {
+		t.Fatal("two default ClientHellos were byte-identical; expected random GREASE and extension permutation")
+	}
+
+	// 3. ServerHello + Key Schedule + Bound Certificate + CertificateVerify + Finished.
+	var serverKey [32]byte
+	copy(serverKey[:], serverPriv.PublicKey().Bytes())
+	sh := BuildServerHello(random, sessID[:], CipherSuiteChaCha20Poly1305, serverKey)
+	parsedSH, err := ParseServerHello(sh)
+	if err != nil || !parsedSH.SelectedTLS13 || !parsedSH.HasKeyShare || parsedSH.KeyShareX25519 != serverKey {
+		t.Fatalf("ParseServerHello = %+v err=%v", parsedSH, err)
+	}
+
+	shared, err := clientPriv.ECDH(serverPriv.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := sha256.New()
+	_, _ = tr.Write(chVTLS)
+	_, _ = tr.Write(sh)
+	var helloHash [32]byte
+	copy(helloHash[:], tr.Sum(nil))
+	hsSecret, cHS, sHS, err := DeriveHandshakeSecrets(shared, helloHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cHS == sHS {
+		t.Fatal("client and server handshake secrets must differ")
+	}
+
+	certPub, certPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authKey := sha256.Sum256([]byte("bound-auth-key"))
+	certMsg, err := BuildBoundCertificate("swcdn.apple.com", authKey, certPub, certPriv, 2400, time.Unix(1_750_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifiedPub, err := VerifyBoundCertificate(certMsg, authKey)
+	if err != nil || !bytes.Equal(verifiedPub, certPub) {
+		t.Fatalf("VerifyBoundCertificate err=%v match=%t", err, bytes.Equal(verifiedPub, certPub))
+	}
+	wrongKey := sha256.Sum256([]byte("wrong-auth-key"))
+	if _, err := VerifyBoundCertificate(certMsg, wrongKey); !errors.Is(err, ErrServerBind) {
+		t.Fatalf("VerifyBoundCertificate wrong key = %v, want ErrServerBind", err)
+	}
+
+	ee := BuildEncryptedExtensions("h2", nil)
+	_, _ = tr.Write(ee)
+	_, _ = tr.Write(certMsg)
+	var cvHash [32]byte
+	copy(cvHash[:], tr.Sum(nil))
+	cv := BuildCertificateVerify(certPriv, cvHash)
+	if err := VerifyCertificateVerify(cv, verifiedPub, cvHash); err != nil {
+		t.Fatalf("VerifyCertificateVerify failed: %v", err)
+	}
+	_, _ = tr.Write(cv)
+	var finHash [32]byte
+	copy(finHash[:], tr.Sum(nil))
+	finData, err := ComputeFinished(sHS, finHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finMsg := BuildFinished(finData)
+	parsedFin, err := ParseFinished(finMsg)
+	if err != nil || parsedFin != finData {
+		t.Fatalf("ParseFinished err=%v", err)
+	}
+	_, _ = tr.Write(finMsg)
+	var appHash [32]byte
+	copy(appHash[:], tr.Sum(nil))
+	cApp, sApp, err := DeriveAppSecrets(hsSecret, appHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cAppNext, err := UpdateTrafficSecret(cApp)
+	if err != nil || cAppNext == cApp || cApp == sApp {
+		t.Fatalf("UpdateTrafficSecret failed: err=%v", err)
+	}
+}
+
+func TestIsLoopbackFallbackAddrAndLocalFallbackPolicy(t *testing.T) {
+	t.Parallel()
+	for _, yes := range []string{"127.0.0.1:8443", "127.0.1.1:443", "[::1]:8443"} {
+		if !IsLoopbackFallbackAddr(yes) {
+			t.Errorf("IsLoopbackFallbackAddr(%q) = false, want true", yes)
+		}
+	}
+	for _, no := range []string{"", "localhost:8443", "192.168.1.10:8443", "203.0.113.10:443", "fonts.gstatic.com:443", "127.0.0.1"} {
+		if IsLoopbackFallbackAddr(no) {
+			t.Errorf("IsLoopbackFallbackAddr(%q) = true, want false", no)
+		}
+	}
+
+	localLimiter := NewFallbackLimiter(DefaultLocalFallbackPolicy(), nil)
+	flow := localLimiter.NewFlow()
+	allowed, err := flow.AllowTransfer(t.Context(), 1<<20)
+	if err != nil || allowed != 1<<20 {
+		t.Fatalf("DefaultLocalFallbackPolicy(1 MiB) = (%d, %v), want (1MiB, nil)", allowed, err)
+	}
+	remoteLimiter := NewFallbackLimiter(DefaultFallbackPolicy(), nil)
+	remoteFlow := remoteLimiter.NewFlow()
+	if _, err := remoteFlow.AllowTransfer(t.Context(), 128<<10); !errors.Is(err, ErrFallbackBudgetEnd) {
+		t.Fatalf("DefaultFallbackPolicy(128 KiB) err = %v, want ErrFallbackBudgetEnd", err)
+	}
+}
+
+func TestTLS13ParsersRejectTrailingBytes(t *testing.T) {
+	clientPriv, err := GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var random, pub [32]byte
+	_, _ = rand.Read(random[:])
+	copy(pub[:], clientPriv.PublicKey().Bytes())
+
+	ch, err := BuildClientHello(ClientHelloParams{
+		SNI:            "fonts.gstatic.com",
+		Random:         random,
+		KeyShareX25519: pub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseClientHello(append(bytes.Clone(ch), 0x00)); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("ParseClientHello(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	sh := BuildServerHello(random, nil, CipherSuiteAES128GCM, pub)
+	if _, err := ParseServerHello(append(bytes.Clone(sh), 0x00)); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("ParseServerHello(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	certPub, certPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authKey := sha256.Sum256([]byte("auth-key"))
+	certMsg, err := BuildBoundCertificate("fonts.gstatic.com", authKey, certPub, certPriv, 700, time.Unix(1_750_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyBoundCertificate(append(bytes.Clone(certMsg), 0x00), authKey); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("VerifyBoundCertificate(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	cvMsg := BuildCertificateVerify(certPriv, authKey)
+	if err := VerifyCertificateVerify(append(bytes.Clone(cvMsg), 0x00), certPub, authKey); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("VerifyCertificateVerify(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	finMsg := BuildFinished(authKey)
+	if _, err := ParseFinished(append(bytes.Clone(finMsg), 0x00)); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("ParseFinished(trailing) = %v, want ErrMalformedTLS", err)
+	}
+}
+
+func TestSNIPickerCooldownMapIsBoundedAndExpires(t *testing.T) {
+	picker := NewSNIPicker(SNIPickerConfig{
+		LocalSeed:  [32]byte{1, 2, 3},
+		MaxEntries: 3,
+	})
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	peer := [32]byte{0x42}
+
+	picker.ReportFailure(peer, TransportVTLS, "host1.example", base)
+	picker.ReportFailure(peer, TransportVTLS, "host2.example", base.Add(1*time.Minute))
+	picker.ReportFailure(peer, TransportVTLS, "host3.example", base.Add(2*time.Minute))
+	picker.ReportFailure(peer, TransportVTLS, "host4.example", base.Add(3*time.Minute))
+
+	picker.mu.Lock()
+	count := len(picker.cooldowns)
+	_, hasHost1 := picker.cooldowns["host1.example"]
+	_, hasHost4 := picker.cooldowns["host4.example"]
+	picker.mu.Unlock()
+	if count != 3 || hasHost1 || !hasHost4 {
+		t.Fatalf("cooldowns bounded eviction failed: len=%d hasHost1=%t hasHost4=%t", count, hasHost1, hasHost4)
+	}
+
+	// Advancing past all cooldowns clears expired entries inside markCooldownLocked.
+	picker.ReportFailure(peer, TransportVTLS, "host5.example", base.Add(30*time.Minute))
+	picker.mu.Lock()
+	afterExpire := len(picker.cooldowns)
+	picker.mu.Unlock()
+	if afterExpire != 1 {
+		t.Fatalf("cooldowns after expiration = %d, want 1", afterExpire)
+	}
+}
+
+func TestReplayRingCollisionsWraparoundAndWipe(t *testing.T) {
+	ring := NewReplayRing()
+	base := time.Unix(1_750_000_000, 0).UTC()
+
+	// Force hash bucket collisions (identical low 2 bytes) and verify backward-shift deletion.
+	makeDigest := func(bucket uint16, seq uint32) [32]byte {
+		var d [32]byte
+		binary.LittleEndian.PutUint16(d[0:2], bucket)
+		binary.LittleEndian.PutUint32(d[2:6], seq)
+		return d
+	}
+
+	const collideBucket = uint16(0x1ffe) // near wrap boundary of 8192-entry table
+	var firstWave [16][32]byte
+	for i := range firstWave {
+		firstWave[i] = makeDigest(collideBucket, uint32(i+1))
+		if !ring.CheckAndRecord(firstWave[i], base) {
+			t.Fatalf("initial insert %d rejected", i)
+		}
+	}
+	for i := range firstWave {
+		if ring.CheckAndRecord(firstWave[i], base.Add(time.Second)) {
+			t.Fatalf("duplicate %d accepted within TTL", i)
+		}
+	}
+
+	// Expire and re-insert half of the colliding chain while other colliding entries remain active.
+	for i := 0; i < 8; i++ {
+		if !ring.CheckAndRecord(firstWave[i], base.Add(ReplayWindowTTL+time.Second)) {
+			t.Fatalf("expired colliding entry %d rejected", i)
+		}
+	}
+	// Remaining entries from firstWave must still be found if tested at base+1s (before their expiry),
+	// and re-inserted entries must be rejected as duplicates at base+ReplayWindowTTL+2s.
+	for i := 8; i < 16; i++ {
+		if ring.CheckAndRecord(firstWave[i], base.Add(time.Second)) {
+			t.Fatalf("active colliding entry %d lost after backward-shift delete", i)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		if ring.CheckAndRecord(firstWave[i], base.Add(ReplayWindowTTL+2*time.Second)) {
+			t.Fatalf("re-inserted colliding entry %d not tracked", i)
+		}
+	}
+
+	// Fill past ReplayRingSize to exercise ring wrap-around eviction with collisions.
+	ring.Wipe()
+	for i := range ReplayRingSize + 64 {
+		d := makeDigest(uint16(i%7), uint32(i+1))
+		if !ring.CheckAndRecord(d, base) {
+			t.Fatalf("unique wraparound entry %d rejected", i)
+		}
+	}
+	// Entries 0..63 were evicted by ring wrap-around and must be re-admitted.
+	for i := range 64 {
+		d := makeDigest(uint16(i%7), uint32(i+1))
+		if !ring.CheckAndRecord(d, base.Add(time.Second)) {
+			t.Fatalf("evicted entry %d was still rejected", i)
+		}
+	}
+	// Recent entries (still in ring) must still be rejected.
+	for i := ReplayRingSize - 32; i < ReplayRingSize+64; i++ {
+		d := makeDigest(uint16(i%7), uint32(i+1))
+		if ring.CheckAndRecord(d, base.Add(time.Second)) {
+			t.Fatalf("un-evicted entry %d was accepted as duplicate", i)
+		}
+	}
+
+	// Wipe resets all state.
+	ring.Wipe()
+	d := makeDigest(0, uint32(ReplayRingSize))
+	if !ring.CheckAndRecord(d, base.Add(time.Second)) {
+		t.Fatal("entry rejected after Wipe")
+	}
+
+	// ReplayDigest zero-alloc fast path matches SHA-256 of clientPub||token.
+	pub := make([]byte, 32)
+	var tok [AuthTokenSize]byte
+	for i := range pub {
+		pub[i] = byte(i + 1)
+		tok[i] = byte(0x80 + i)
+	}
+	want := sha256.Sum256(append(append([]byte(nil), pub...), tok[:]...))
+	if got := ReplayDigest(pub, tok); got != want {
+		t.Fatalf("ReplayDigest mismatch: got %x want %x", got, want)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = ReplayDigest(pub, tok)
+	}); allocs != 0 {
+		t.Fatalf("ReplayDigest allocs = %v, want 0", allocs)
+	}
+}
+
+func reflectPtrSpan(t reflect.Type) uintptr {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Chan, reflect.Map, reflect.Func:
+		return t.Size()
+	case reflect.String, reflect.Slice:
+		return reflect.TypeFor[uintptr]().Size()
+	case reflect.Interface:
+		return t.Size()
+	case reflect.Array:
+		if t.Len() == 0 {
+			return 0
+		}
+		elemSpan := reflectPtrSpan(t.Elem())
+		if elemSpan == 0 {
+			return 0
+		}
+		return uintptr(t.Len()-1)*t.Elem().Size() + elemSpan
+	case reflect.Struct:
+		var maxEnd uintptr
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if span := reflectPtrSpan(f.Type); span > 0 {
+				if end := f.Offset + span; end > maxEnd {
+					maxEnd = end
+				}
+			}
+		}
+		return maxEnd
+	default:
+		return 0
+	}
+}
+
+func TestVeilNoscanAndCompactLayouts(t *testing.T) {
+	if span := reflectPtrSpan(reflect.TypeFor[ReplayRing]()); span != 0 {
+		t.Fatalf("ReplayRing ptrSpan = %d, want 0 (noscan)", span)
+	}
+	if sz := reflect.TypeFor[replayEntry]().Size(); sz != 40 {
+		t.Fatalf("replayEntry size = %d, want 40", sz)
+	}
+	if sz := reflect.TypeFor[affinityEntry]().Size(); sz > 48 {
+		t.Fatalf("affinityEntry size = %d, want <= 48", sz)
+	}
+	if span := reflectPtrSpan(reflect.TypeFor[FallbackLimiter]()); span > 16 {
+		t.Fatalf("FallbackLimiter ptrSpan = %d, want <= 16", span)
+	}
+	if span := reflectPtrSpan(reflect.TypeFor[FallbackFlow]()); span > 16 {
+		t.Fatalf("FallbackFlow ptrSpan = %d, want <= 16", span)
+	}
+}
