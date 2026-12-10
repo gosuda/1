@@ -6,7 +6,7 @@ import "gosuda.org/hqq/secureexec"
 
 const (
 	// Version is the release that built the embedded binaries.
-	Version = "v0.2.101570810307801"
+	Version = "v0.2.101570810307802"
 	// ChromiumVersion is the Chromium release whose network stack they contain.
 	ChromiumVersion = "157.0.8103.78"
 	// ChromiumMajor is the Chromium major version string (e.g. "157").
@@ -19,12 +19,12 @@ const (
 // ReleaseHashes maps "<GOOS>/<GOARCH>" to the SHA-256 digest of the embedded
 // chrome_net_server binary.
 var ReleaseHashes = map[string]secureexec.Hash{
-	"darwin/amd64":  mustHash("20082de31eadd9f42f2ddd8feabe0e66d444b269bffe5f851758af953e5e19c9"),
-	"darwin/arm64":  mustHash("5e94473f55f4e804af0f20d8b43e8c6bb9e0677694229f38859a9f9b7bda3e7e"),
-	"linux/amd64":   mustHash("b4bfca1d14685412f0a77a6ee307bc946392c1c52ad6c7e5a5c5760faa96ee91"),
-	"linux/arm64":   mustHash("1c9f1bf31c2c7fef8ec558efcc31e2daa60cf3c0dc44264e39ba93d0b2ae0eb4"),
-	"windows/amd64": mustHash("b10f005e1abf81da64714b5fc0e4f16f270084c4c7f8a9991b28b0b4d6f58467"),
-	"windows/arm64": mustHash("afacd01451a9006239319a9d987f3085ff653e5f18d5287557bdeb6b0965e80c"),
+	"darwin/amd64":  mustHash("0b7b3fd3f144423ee374a5187c59024cd9a039ad0465661bf1df806d7bdc7550"),
+	"darwin/arm64":  mustHash("e01698259eb21c21c770dacb4e7a3013eacd4f517ba9358b8f08fdf598614939"),
+	"linux/amd64":   mustHash("f57a376c984be08a43a026dfde96579189badec8e71914023458b5747047c4b3"),
+	"linux/arm64":   mustHash("24c7418a8b2803a2ae05289bf7acc55a3f0793ca27b40fc47da13006e22df43e"),
+	"windows/amd64": mustHash("c8d693ea93644a559bec74ee65d3672a2e9e7dcddd4f936642f82c047ea6e0ac"),
+	"windows/arm64": mustHash("fc2d4be90eed77e46e47f894df34ae26f7f9f1362b913888e236e1a7751243db"),
 }
 
 // ExpectedHash returns the pinned SHA-256 digest of chrome_net_server for goos/goarch.
