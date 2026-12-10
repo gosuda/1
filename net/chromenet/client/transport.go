@@ -2,12 +2,14 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +25,10 @@ type Options struct {
 	// UserAgent replaces the engine's default desktop Chrome User-Agent. A User-Agent request
 	// header still takes precedence.
 	UserAgent string
+	// Platform selects the OS token used in the engine's default desktop Chrome User-Agent when
+	// UserAgent is empty: "", "windows", "macos", or "linux" (see Platform* constants). Empty
+	// uses the host OS.
+	Platform string
 	// AcceptLanguage replaces the default "en-US,en;q=0.9".
 	AcceptLanguage string
 	// Proxy holds Chromium proxy rules, such as "http://127.0.0.1:8080",
@@ -37,6 +43,58 @@ type Options struct {
 	InsecureSkipVerify bool
 	// Pool supplies engine sessions. Nil uses DefaultPool().
 	Pool *rt.Pool[*Client]
+}
+
+// RequestPriority controls Chromium's net::RequestPriority for HTTP/2 and HTTP/3 stream
+// scheduling and RFC 9218 Priority header generation (with Chromium's default incremental flag
+// enabled). The zero value (PriorityDefault) preserves net::DEFAULT_PRIORITY (LOWEST).
+type RequestPriority uint8
+
+const (
+	PriorityDefault   RequestPriority = iota // net::DEFAULT_PRIORITY (LOWEST -> "i")
+	PriorityThrottled                        // net::THROTTLED (u=5, i)
+	PriorityIdle                             // net::IDLE (u=4, i)
+	PriorityLowest                           // net::LOWEST (u=3 omitted -> "i")
+	PriorityLow                              // net::LOW (u=2, i)
+	PriorityMedium                           // net::MEDIUM (u=1, i — Chrome fetch/XHR)
+	PriorityHighest                          // net::HIGHEST (u=0, i — Chrome document navigation)
+)
+
+type headerOrderCtxKey struct{}
+type requestPriorityCtxKey struct{}
+
+const maxCustomHeaderOrder = 256
+
+// WithHeaderOrder returns a copy of ctx instructing Transport.RoundTrip to emit request headers
+// in the given order (matched case-insensitively). Headers not listed in order follow in Chrome's
+// default order. Calling WithHeaderOrder(ctx) with no arguments resets any inherited custom order
+// back to Chrome's default.
+//
+// Applies to both caller-supplied headers and engine-injected headers (Referer, User-Agent,
+// Accept-Encoding, Accept-Language). Transport-managed framing headers (Content-Length, and on
+// HTTP/1.1 Host, Connection, Proxy-Connection, Transfer-Encoding) always precede extra headers;
+// when Priority is not set in req.Header, Chromium's auto-generated priority header is always
+// emitted last. Applies only to Transport.RoundTrip (not WebSocket or WebTransport).
+func WithHeaderOrder(ctx context.Context, order ...string) context.Context {
+	cp := make([]string, len(order))
+	copy(cp, order)
+	return context.WithValue(ctx, headerOrderCtxKey{}, cp)
+}
+
+func headerOrderFromContext(ctx context.Context) ([]string, bool) {
+	v, ok := ctx.Value(headerOrderCtxKey{}).([]string)
+	return v, ok
+}
+
+// WithRequestPriority returns a copy of ctx with the given Chromium RequestPriority for
+// Transport.RoundTrip. Passing PriorityDefault resets an inherited priority back to default.
+func WithRequestPriority(ctx context.Context, p RequestPriority) context.Context {
+	return context.WithValue(ctx, requestPriorityCtxKey{}, p)
+}
+
+func requestPriorityFromContext(ctx context.Context) (RequestPriority, bool) {
+	p, ok := ctx.Value(requestPriorityCtxKey{}).(RequestPriority)
+	return p, ok
 }
 
 func (o Options) engineOptions() []byte {
@@ -55,6 +113,8 @@ func (o Options) engineOptions() []byte {
 	}
 	if o.UserAgent != "" {
 		add("user_agent", o.UserAgent)
+	} else if o.Platform != "" {
+		add("platform", o.Platform)
 	}
 	if o.AcceptLanguage != "" {
 		add("accept_language", o.AcceptLanguage)
@@ -69,14 +129,63 @@ func (o Options) engineOptions() []byte {
 	return b.Bytes()
 }
 
-func validOptionValue(v string) bool { return !strings.ContainsAny(v, "\r\n") }
-
-// validate rejects option values that would break the line-based engine options.
-func (o Options) validate() error {
-	for _, v := range []string{o.UserAgent, o.AcceptLanguage, o.Proxy} {
-		if !validOptionValue(v) {
-			return errors.New("chromenet: option values must not contain line breaks")
+// isValidHeaderName reports whether s is a non-empty RFC 7230 token (tchar).
+func isValidHeaderName(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
 		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isValidHeaderValue reports whether v contains no NUL, CR, LF, DEL, or C0 control bytes other
+// than HTAB (RFC 9110 §5.5).
+func isValidHeaderValue(v string) bool {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == 0x7f || (c < 0x20 && c != '\t') {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidProxyValue(v string) bool {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// validate rejects option values that would break engine options or header serialization.
+func (o Options) validate() error {
+	if !isValidHeaderValue(o.UserAgent) {
+		return errors.New("chromenet: UserAgent contains invalid control characters")
+	}
+	if !isValidHeaderValue(o.AcceptLanguage) {
+		return errors.New("chromenet: AcceptLanguage contains invalid control characters")
+	}
+	if !isValidProxyValue(o.Proxy) {
+		return errors.New("chromenet: Proxy contains invalid control characters")
+	}
+	switch o.Platform {
+	case "", PlatformWindows, PlatformMacOS, PlatformLinux:
+	default:
+		return fmt.Errorf("chromenet: unsupported platform %q (want \"\", \"windows\", \"macos\", or \"linux\")", o.Platform)
 	}
 	return nil
 }
@@ -157,6 +266,13 @@ func (t *Transport) Close() error {
 }
 
 // RoundTrip sends req through the Chromium network stack.
+//
+// Request headers are emitted in deterministic Chrome desktop order unless overridden via
+// WithHeaderOrder. A Referer header is forwarded through Chromium's URLRequest::SetReferrer with
+// net::ReferrerPolicy::NEVER_CLEAR (so cross-origin and HTTPS-to-HTTP referrers are preserved),
+// subject to Chromium's GetAsReferrer() sanitization: credentials and fragments are stripped, bare
+// origins receive a trailing slash, non-HTTP(S) or invalid URLs are omitted, and referrers longer
+// than 4096 bytes are truncated to their origin.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	bodyOwnedByUpload := false
 	if req.Body != nil {
@@ -175,11 +291,29 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := t.opts.validate(); err != nil {
 		return nil, err
 	}
-	head, err := requestHead(req)
+	ctx := req.Context()
+	var (
+		customOrder []string
+		extraFlags  uint32
+	)
+	if rawOrder, ok := headerOrderFromContext(ctx); ok {
+		var err error
+		customOrder, err = parseCustomHeaderOrder(rawOrder)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if p, ok := requestPriorityFromContext(ctx); ok {
+		if p > PriorityHighest {
+			return nil, fmt.Errorf("chromenet: invalid request priority %d", p)
+		}
+		extraFlags |= uint32(p) << CHROME_REQ_PRIORITY_SHIFT
+	}
+	head, orderFlag, err := requestHead(req, customOrder)
 	if err != nil {
 		return nil, err
 	}
-	ctx := req.Context()
+	extraFlags |= orderFlag
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -193,7 +327,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	stop := context.AfterFunc(ctx, x.cancel)
 	x.stop = stop
 
-	resp, err := x.start(req, head, &bodyOwnedByUpload)
+	resp, err := x.start(req, head, extraFlags, &bodyOwnedByUpload)
 	if err != nil {
 		x.release()
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -297,7 +431,7 @@ func (x *exchange) acquireEngine() (Engine, error) {
 	return eng, nil
 }
 
-func (x *exchange) start(req *http.Request, head []byte, bodyOwnedByUpload *bool) (*http.Response, error) {
+func (x *exchange) start(req *http.Request, head []byte, extraFlags uint32, bodyOwnedByUpload *bool) (*http.Response, error) {
 	eng, err := x.acquireEngine()
 	if err != nil {
 		return nil, err
@@ -312,10 +446,8 @@ func (x *exchange) start(req *http.Request, head []byte, bodyOwnedByUpload *bool
 		}
 	}
 
-	var (
-		flags    uint32
-		initBody []byte
-	)
+	flags := extraFlags
+	var initBody []byte
 	if bodyLen > 0 && bodyLen <= inlineBodyLimit {
 		// Small known-length body fast path: read inline so the engine uses a rewindable
 		// in-memory upload stream with zero extra RPCs or upload sessions.
@@ -327,9 +459,9 @@ func (x *exchange) start(req *http.Request, head []byte, bodyOwnedByUpload *bool
 			return nil, fmt.Errorf("chromenet: ContentLength=%d with Body length %d", bodyLen, len(b))
 		}
 		initBody = b
-		flags = CHROME_REQ_BODY_COMPLETE
+		flags |= CHROME_REQ_BODY_COMPLETE
 	} else if bodyLen != 0 && req.GetBody != nil {
-		flags = CHROME_REQ_CAN_REWIND
+		flags |= CHROME_REQ_CAN_REWIND
 	}
 
 	r, reqID, err := x.cl.ChromeRequestStart(eng, head, bodyLen, flags, initBody)
@@ -584,44 +716,175 @@ var hopHeaders = map[string]bool{
 	"Upgrade":           true,
 }
 
-// requestHead encodes "METHOD URL\n" and one "Name: value\n" line per header. Repeated values are
-// joined as HTTP allows ("; " for Cookie, ", " otherwise).
-func requestHead(req *http.Request) ([]byte, error) {
+func parseCustomHeaderOrder(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, rawName := range raw {
+		if !isValidHeaderName(rawName) {
+			return nil, fmt.Errorf("chromenet: invalid header name %q in WithHeaderOrder", rawName)
+		}
+		lower := strings.ToLower(rawName)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		out = append(out, lower)
+	}
+	if len(out) > maxCustomHeaderOrder {
+		return nil, fmt.Errorf("chromenet: WithHeaderOrder has %d entries (max %d)", len(out), maxCustomHeaderOrder)
+	}
+	return out, nil
+}
+
+type headerGroupEntry struct {
+	origKey string
+	values  []string
+}
+
+// appendNormalizedHeaders validates, merges case-insensitive duplicate keys deterministically, and
+// writes "Name: value\n" lines sorted by ASCII lowercase header name without mutating h.
+//
+// Every raw header key is validated as an RFC 7230 token before lowercasing or hop-header
+// filtering, and every raw header value is validated before merging or single-value selection.
+// Cookie values are joined with "; "; Referer and Origin unconditionally emit only the first
+// non-empty value (and are omitted if all values are empty); all other headers are joined with
+// ", ".
+func appendNormalizedHeaders(b *bytes.Buffer, h http.Header, filterHop bool) error {
+	if len(h) == 0 {
+		return nil
+	}
+	groups := make(map[string][]headerGroupEntry, len(h))
+	for name, values := range h {
+		if len(values) == 0 {
+			continue
+		}
+		if !isValidHeaderName(name) {
+			return fmt.Errorf("chromenet: invalid header %q", name)
+		}
+		if filterHop && hopHeaders[textproto.CanonicalMIMEHeaderKey(name)] {
+			continue
+		}
+		for _, v := range values {
+			if !isValidHeaderValue(v) {
+				return fmt.Errorf("chromenet: invalid header %q", name)
+			}
+		}
+		lower := strings.ToLower(name)
+		groups[lower] = append(groups[lower], headerGroupEntry{origKey: name, values: values})
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	lowerKeys := make([]string, 0, len(groups))
+	for k := range groups {
+		lowerKeys = append(lowerKeys, k)
+	}
+	slices.Sort(lowerKeys)
+	for _, lower := range lowerKeys {
+		entries := groups[lower]
+		if len(entries) > 1 {
+			canon := textproto.CanonicalMIMEHeaderKey(lower)
+			slices.SortFunc(entries, func(a, b headerGroupEntry) int {
+				aCanon := a.origKey == canon
+				bCanon := b.origKey == canon
+				if aCanon != bCanon {
+					if aCanon {
+						return -1
+					}
+					return 1
+				}
+				return cmp.Compare(a.origKey, b.origKey)
+			})
+		}
+		emitName := entries[0].origKey
+		switch lower {
+		case "referer", "origin":
+			val := ""
+			found := false
+			for _, e := range entries {
+				for _, v := range e.values {
+					if v != "" {
+						val = v
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			b.WriteString(emitName)
+			b.WriteString(": ")
+			b.WriteString(val)
+			b.WriteByte('\n')
+		default:
+			sep := ", "
+			if lower == "cookie" {
+				sep = "; "
+			}
+			b.WriteString(emitName)
+			b.WriteString(": ")
+			first := true
+			for _, e := range entries {
+				for _, v := range e.values {
+					if !first {
+						b.WriteString(sep)
+					}
+					b.WriteString(v)
+					first = false
+				}
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return nil
+}
+
+// requestHead encodes "METHOD URL\n", an optional comma-separated custom header order line when
+// customOrder is non-empty, and deterministic "Name: value\n" header lines.
+func requestHead(req *http.Request, customOrder []string) ([]byte, uint32, error) {
 	method := req.Method
 	if method == "" {
 		method = http.MethodGet
 	}
-	if strings.ContainsAny(method, " \r\n") {
-		return nil, fmt.Errorf("chromenet: invalid method %q", method)
+	if !isValidHeaderName(method) {
+		return nil, 0, fmt.Errorf("chromenet: invalid method %q", method)
 	}
 	u := req.URL.String()
-	if strings.ContainsAny(u, " \r\n") {
-		return nil, fmt.Errorf("chromenet: invalid URL %q", u)
+	if strings.ContainsAny(u, " \r\n\x00") {
+		return nil, 0, fmt.Errorf("chromenet: invalid URL %q", u)
 	}
-	var b bytes.Buffer
+	var (
+		b         bytes.Buffer
+		orderFlag uint32
+	)
 	b.WriteString(method)
 	b.WriteByte(' ')
 	b.WriteString(u)
 	b.WriteByte('\n')
-	for name, values := range req.Header {
-		key := textproto.CanonicalMIMEHeaderKey(name)
-		if hopHeaders[key] || len(values) == 0 {
-			continue
+	if len(customOrder) > 0 {
+		orderFlag = CHROME_REQ_HEADER_ORDER
+		for i, name := range customOrder {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(name)
 		}
-		sep := ", "
-		if key == "Cookie" {
-			sep = "; "
-		}
-		v := strings.Join(values, sep)
-		if strings.ContainsAny(name, ":\r\n") || strings.ContainsAny(v, "\r\n") {
-			return nil, fmt.Errorf("chromenet: invalid header %q", name)
-		}
-		b.WriteString(name)
-		b.WriteString(": ")
-		b.WriteString(v)
 		b.WriteByte('\n')
 	}
-	return b.Bytes(), nil
+	if err := appendNormalizedHeaders(&b, req.Header, true); err != nil {
+		return nil, 0, err
+	}
+	if b.Len() > int(CHROME_NET_MAX_HEAD) {
+		return nil, 0, fmt.Errorf("chromenet: request head size %d exceeds max %d", b.Len(), CHROME_NET_MAX_HEAD)
+	}
+	return b.Bytes(), orderFlag, nil
 }
 
 // decodedEncodings are the content codings the network stack removes before the body reaches

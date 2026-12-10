@@ -68,7 +68,10 @@ executable("chrome_net_server") {
     "ws.cc",
     "wt.cc",
   ]
-  defines = [ "CHROMENET_CHROME_MAJOR=\"$chrome_version_major\"" ]
+  defines = [
+    "CHROMENET_CHROME_MAJOR=\"$chrome_version_major\"",
+    "CHROMENET_CHROME_VERSION=\"$chrome_version_full\"",
+  ]
   deps = [
     ":hqq",
     "//base",

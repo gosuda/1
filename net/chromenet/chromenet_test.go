@@ -17,7 +17,39 @@ import (
 	"time"
 
 	chromenet "gosuda.org/chromenet"
+	"gosuda.org/chromenet/client"
 )
+
+func TestRootExports(t *testing.T) {
+	if chromenet.PlatformWindows != client.PlatformWindows ||
+		chromenet.PlatformMacOS != client.PlatformMacOS ||
+		chromenet.PlatformLinux != client.PlatformLinux {
+		t.Fatal("platform constants mismatch")
+	}
+	if chromenet.ChromeVersion() == "" || chromenet.ChromeVersion() != client.ChromeVersion() {
+		t.Fatalf("ChromeVersion() = %q", chromenet.ChromeVersion())
+	}
+	if chromenet.ChromeMajor() <= 0 || chromenet.ChromeMajor() != client.ChromeMajor() {
+		t.Fatalf("ChromeMajor() = %d", chromenet.ChromeMajor())
+	}
+	if chromenet.ChromeSecChUa() == "" || chromenet.ChromeSecChUa() != client.ChromeSecChUa() {
+		t.Fatalf("ChromeSecChUa() = %q", chromenet.ChromeSecChUa())
+	}
+	ctx := chromenet.WithHeaderOrder(context.Background(), "Accept", "User-Agent")
+	ctx = chromenet.WithRequestPriority(ctx, chromenet.PriorityHighest)
+	if ctx == nil {
+		t.Fatal("nil context")
+	}
+	if chromenet.PriorityDefault != client.PriorityDefault ||
+		chromenet.PriorityThrottled != client.PriorityThrottled ||
+		chromenet.PriorityIdle != client.PriorityIdle ||
+		chromenet.PriorityLowest != client.PriorityLowest ||
+		chromenet.PriorityLow != client.PriorityLow ||
+		chromenet.PriorityMedium != client.PriorityMedium ||
+		chromenet.PriorityHighest != client.PriorityHighest {
+		t.Fatal("priority constants mismatch")
+	}
+}
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

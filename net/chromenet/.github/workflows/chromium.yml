@@ -115,6 +115,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          unset GOCACHEPROG
           cache_program=$(go env GOCACHEPROG)
           test -z "$cache_program"
 
@@ -134,6 +135,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          unset GOCACHEPROG
           git fetch origin main --tags
           if [ "$(git rev-parse origin/main)" != "$PIN_SOURCE" ]; then
             printf '%s\n' 'main moved since the pin was made; dispatch this workflow again from main with retry_existing=true for the failed version' >&2

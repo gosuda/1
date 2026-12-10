@@ -7,17 +7,27 @@
 #include <string.h>
 
 #include <algorithm>
+#include <compare>
+#include <numeric>
+#include <optional>
 #include <string_view>
 #include <utility>
 
 #include "base/check.h"
+#include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/memory/weak_ptr.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
-#include "base/strings/strcat.h"
+#include "base/strings/string_util.h"
+#include "base/supports_user_data.h"
 #include "net/base/io_buffer.h"
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
+#include "net/base/network_delegate_impl.h"
 #include "net/base/network_handle.h"
+#include "net/base/request_priority.h"
 #include "net/base/upload_data_stream.h"
 #include "net/cert/x509_certificate.h"
 #include "net/http/http_connection_info.h"
@@ -27,7 +37,9 @@
 #include "net/ssl/ssl_private_key.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "net/url_request/redirect_info.h"
+#include "net/url_request/referrer_policy.h"
 #include "net/url_request/url_request_context.h"
+#include "net/url_request/url_request_job.h"
 #include "third_party/chromenet/chrome_net.h"
 #include "third_party/chromenet/internal.h"
 
@@ -50,7 +62,142 @@ constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
         policy_exception_justification: "Not applicable: the engine is a library."
       })");
 
+constexpr size_t kMaxCustomHeaderOrder = 256;
+
+const void* const kRequestOrderUserDataKey = &kRequestOrderUserDataKey;
+
+struct RequestOrderData : public base::SupportsUserData::Data {
+  explicit RequestOrderData(base::flat_map<std::string, size_t> order)
+      : custom_order(std::move(order)) {}
+  ~RequestOrderData() override = default;
+
+  void InvalidatePending() { weak_factory.InvalidateWeakPtrs(); }
+  base::WeakPtr<RequestOrderData> AsWeakPtr() { return weak_factory.GetWeakPtr(); }
+
+  base::flat_map<std::string, size_t> custom_order;
+  base::WeakPtrFactory<RequestOrderData> weak_factory{this};
+};
+
+RequestOrderData* GetOrderData(net::URLRequest* request) {
+  return request ? static_cast<RequestOrderData*>(request->GetUserData(kRequestOrderUserDataKey))
+                 : nullptr;
+}
+
+// Canonical Chrome desktop request header ordering (single source of truth).
+// Transport-managed framing headers (Content-Length, and on HTTP/1.1 Host, Connection,
+// Proxy-Connection, Transfer-Encoding) are emitted before extra headers by //net; when Priority
+// is omitted by the caller, Chromium's auto-generated priority header is appended last.
+size_t ChromeHeaderRank(std::string_view lower) {
+  if (lower == "pragma") return 10;
+  if (lower == "cache-control") return 20;
+  if (lower == "sec-ch-ua") return 30;
+  if (lower == "sec-ch-ua-mobile") return 31;
+  if (lower == "sec-ch-ua-platform") return 32;
+  if (lower == "sec-ch-ua-arch") return 33;
+  if (lower == "sec-ch-ua-bitness") return 34;
+  if (lower == "sec-ch-ua-full-version") return 35;
+  if (lower == "sec-ch-ua-full-version-list") return 36;
+  if (lower == "sec-ch-ua-model") return 37;
+  if (lower == "sec-ch-ua-platform-version") return 38;
+  if (lower == "sec-ch-ua-wow64") return 39;
+  if (lower == "sec-ch-ua-form-factors") return 40;
+  if (lower.starts_with("sec-ch-")) return 45;
+  if (lower == "dnt") return 50;
+  if (lower == "upgrade-insecure-requests") return 60;
+  if (lower == "user-agent") return 70;
+  if (lower == "content-type") return 80;
+  if (lower == "accept") return 90;
+  if (lower == "origin") return 110;
+  if (lower == "sec-fetch-site") return 120;
+  if (lower == "sec-fetch-mode") return 121;
+  if (lower == "sec-fetch-user") return 122;
+  if (lower == "sec-fetch-dest") return 123;
+  if (lower.starts_with("sec-fetch-")) return 125;
+  if (lower == "referer") return 130;
+  if (lower == "accept-encoding") return 140;
+  if (lower == "accept-language") return 150;
+  if (lower == "cookie") return 160;
+  if (lower == "priority") return 170;
+  return 100;
+}
+
+class HeaderOrderNetworkDelegate final : public net::NetworkDelegateImpl {
+ public:
+  HeaderOrderNetworkDelegate() = default;
+  ~HeaderOrderNetworkDelegate() override = default;
+
+ private:
+  int OnBeforeStartTransaction(net::URLRequest* request,
+                               const net::HttpRequestHeaders& headers,
+                               OnBeforeStartTransactionCallback callback) override {
+    RequestOrderData* data = GetOrderData(request);
+    if (!data) {
+      return net::OK;
+    }
+    const auto& vec = headers.GetHeaderVector();
+    if (vec.size() <= 1) {
+      return net::OK;
+    }
+    struct HeaderSortKey {
+      int group;
+      size_t rank;
+      std::string lower;
+      auto operator<=>(const HeaderSortKey&) const = default;
+    };
+    std::vector<HeaderSortKey> keys;
+    keys.reserve(vec.size());
+    for (const auto& pair : vec) {
+      std::string lower = base::ToLowerASCII(pair.key);
+      if (auto it = data->custom_order.find(lower); it != data->custom_order.end()) {
+        keys.push_back(HeaderSortKey{0, it->second, {}});
+      } else {
+        size_t rank = ChromeHeaderRank(lower);
+        keys.push_back(HeaderSortKey{1, rank, std::move(lower)});
+      }
+    }
+    std::vector<size_t> indices(vec.size());
+    std::iota(indices.begin(), indices.end(), 0);
+    std::stable_sort(indices.begin(), indices.end(),
+                     [&keys](size_t a, size_t b) { return keys[a] < keys[b]; });
+    if (std::is_sorted(indices.begin(), indices.end())) {
+      return net::OK;
+    }
+    net::HttpRequestHeaders reordered;
+    for (size_t idx : indices) {
+      reordered.SetHeader(vec[idx].key, vec[idx].value);
+    }
+    NetRunner()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<RequestOrderData> guard, OnBeforeStartTransactionCallback cb,
+               net::HttpRequestHeaders updated) {
+              if (!guard) {
+                return;
+              }
+              std::move(cb).Run(net::OK, std::optional<net::HttpRequestHeaders>(std::move(updated)));
+            },
+            data->AsWeakPtr(), std::move(callback), std::move(reordered)));
+    return net::ERR_IO_PENDING;
+  }
+
+  void OnCompleted(net::URLRequest* request, bool started, int net_error) override {
+    if (RequestOrderData* data = GetOrderData(request)) {
+      data->InvalidatePending();
+    }
+  }
+
+  void OnURLRequestDestroyed(net::URLRequest* request) override {
+    if (RequestOrderData* data = GetOrderData(request)) {
+      data->InvalidatePending();
+    }
+  }
+};
+
 }  // namespace
+
+std::unique_ptr<net::NetworkDelegate> CreateHeaderOrderNetworkDelegate() {
+  return std::make_unique<HeaderOrderNetworkDelegate>();
+}
 
 // RequestCore -------------------------------------------------------------------------------
 
@@ -208,9 +355,19 @@ int RequestCore::WaitWrite(uint32_t epoch, bool wait_for_head) {
 
 // ParseRequestHead --------------------------------------------------------------------------
 
-bool ParseRequestHead(const char* data, size_t len, RequestParams* out) {
-  std::vector<std::string_view> lines = base::SplitStringPiece(
-      std::string_view(data, len), "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+bool ParseRequestHead(const char* data, size_t len, uint32_t flags, RequestParams* out) {
+  if (data == nullptr || len == 0) {
+    return false;
+  }
+  std::string_view view(data, len);
+  if (view.back() == '\n') {
+    view.remove_suffix(1);
+  }
+  if (view.empty()) {
+    return false;
+  }
+  std::vector<std::string_view> lines =
+      base::SplitStringPiece(view, "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
   if (lines.empty()) {
     return false;
   }
@@ -221,6 +378,9 @@ bool ParseRequestHead(const char* data, size_t len, RequestParams* out) {
     return s;
   };
   std::string_view first = strip_cr(lines[0]);
+  if (first.empty()) {
+    return false;
+  }
   size_t sp = first.find(' ');
   if (sp == std::string_view::npos) {
     return false;
@@ -235,8 +395,36 @@ bool ParseRequestHead(const char* data, size_t len, RequestParams* out) {
   }
   out->method = std::string(method);
   out->url = std::move(url);
-  for (size_t i = 1; i < lines.size(); ++i) {
+  size_t start_line = 1;
+  if ((flags & CHROME_REQ_HEADER_ORDER) != 0) {
+    if (lines.size() < 2) {
+      return false;
+    }
+    std::string_view order_line = strip_cr(lines[1]);
+    if (order_line.empty()) {
+      return false;
+    }
+    std::vector<std::string_view> tokens =
+        base::SplitStringPiece(order_line, ",", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
+    if (tokens.empty() || tokens.size() > kMaxCustomHeaderOrder) {
+      return false;
+    }
+    size_t next_rank = 0;
+    for (std::string_view tok : tokens) {
+      if (tok.empty() || !net::HttpUtil::IsValidHeaderName(tok)) {
+        return false;
+      }
+      if (out->custom_order.try_emplace(base::ToLowerASCII(tok), next_rank).second) {
+        ++next_rank;
+      }
+    }
+    start_line = 2;
+  }
+  for (size_t i = start_line; i < lines.size(); ++i) {
     std::string_view line = strip_cr(lines[i]);
+    if (line.empty()) {
+      return false;
+    }
     size_t colon = line.find(':');
     if (colon == std::string_view::npos) {
       return false;
@@ -247,6 +435,10 @@ bool ParseRequestHead(const char* data, size_t len, RequestParams* out) {
       return false;
     }
     out->headers.SetHeader(name, value);
+  }
+  if (auto ref = out->headers.GetHeader(net::HttpRequestHeaders::kReferer)) {
+    out->referer = std::move(*ref);
+    out->headers.RemoveHeader(net::HttpRequestHeaders::kReferer);
   }
   return true;
 }
@@ -477,10 +669,23 @@ void Job::Start(RequestParams params) {
     Fail(net::ERR_FAILED);
     return;
   }
-  request_ = context->CreateRequest(params.url, net::DEFAULT_PRIORITY, this, kTrafficAnnotation,
+  request_ = context->CreateRequest(params.url, params.priority, this, kTrafficAnnotation,
                                     net::handles::kInvalidNetworkHandle);
   request_->set_method(params.method);
+  request_->set_referrer_policy(net::ReferrerPolicy::NEVER_CLEAR);
+  if (!params.referer.empty()) {
+    GURL ref_url(params.referer);
+    if (ref_url.is_valid()) {
+      GURL effective = net::URLRequestJob::ComputeReferrerForPolicy(
+          net::ReferrerPolicy::NEVER_CLEAR, ref_url, params.url, nullptr);
+      if (effective.is_valid()) {
+        request_->SetReferrer(effective.spec());
+      }
+    }
+  }
   request_->SetExtraRequestHeaders(params.headers);
+  request_->SetUserData(kRequestOrderUserDataKey,
+                        std::make_unique<RequestOrderData>(std::move(params.custom_order)));
   request_->SetLoadFlags(net::LOAD_DISABLE_CACHE | net::LOAD_DO_NOT_SAVE_COOKIES);
   if (params.body_complete) {
     if (!params.initial_body.empty()) {

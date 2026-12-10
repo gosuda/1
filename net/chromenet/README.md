@@ -27,6 +27,7 @@ flowchart LR
 | Field | Effect |
 |:---|:---|
 | `UserAgent` | Replaces the default desktop Chrome User-Agent of the engine's Chromium version. A `User-Agent` request header still wins. |
+| `Platform` | Selects the OS token used in the default desktop Chrome User-Agent when `UserAgent` is empty: `""` (host OS), `"windows"`, `"macos"`, or `"linux"` (`PlatformWindows`, `PlatformMacOS`, `PlatformLinux`). |
 | `AcceptLanguage` | Replaces `en-US,en;q=0.9`. |
 | `Proxy` | Chromium proxy rules, such as `http://127.0.0.1:8080` or `socks5://127.0.0.1:1080`. Empty means direct. |
 | `DisableHTTP2`, `DisableQUIC` | Turn the protocols off. |
@@ -35,6 +36,13 @@ flowchart LR
 | `Pool` | Engine sessions to use; nil uses `client.DefaultPool()` (64 concurrent requests). |
 
 `HQQ_CHROME_NET_SERVER=/path/to/chrome_net_server` replaces the embedded binary, for example with a local build.
+
+### Version metadata, header ordering, `Referer`, and request priority
+
+- **Embedded Chromium metadata**: `ChromeVersion()`, `ChromeMajor()`, and `ChromeSecChUa()` return the full version, major version, and GREASE `Sec-CH-UA` brand string matching the embedded engine (`internal/embedded/hashes.go`, kept in sync automatically by `scripts/engine/pin-embedded.sh`). When `HQQ_CHROME_NET_SERVER` overrides the embedded binary, `(*client.Client).ChromeNetVersion()` queries the running worker directly.
+- **Deterministic Chrome header order**: `Transport.RoundTrip` emits both caller-supplied and engine-injected headers (`User-Agent`, `Referer`, `Accept-Encoding`, `Accept-Language`) in Chrome's canonical desktop wire order rather than Go `http.Header` map iteration order. Use `WithHeaderOrder(ctx, ...)` to place specific headers first (calling `WithHeaderOrder(ctx)` with no arguments resets back to Chrome's default). Transport-managed framing headers (`Content-Length`, and on HTTP/1.1 `Host`, `Connection`, `Proxy-Connection`, `Transfer-Encoding`) always precede extra headers; when `Priority` is not set in `req.Header`, Chromium's auto-generated `priority` header is always emitted last.
+- **`Referer` handling**: `Referer` is passed through Chromium's `URLRequest::SetReferrer` with `net::ReferrerPolicy::NEVER_CLEAR`, so cross-origin and HTTPS-to-HTTP referrers are preserved (unlike `net/http.Transport`, Chromium's `GetAsReferrer()` still strips `user:pass@` and `#fragment`, appends a trailing `/` to bare origins, omits invalid or non-HTTP(S) URLs, and truncates referrers longer than 4096 bytes to their origin). `DialWebSocketHeader` does not send `Referer` per RFC 6455.
+- **Request priority**: `WithRequestPriority(ctx, p)` sets Chromium's `net::RequestPriority` (`PriorityHighest` → `u=0, i` for document navigation, `PriorityMedium` → `u=1, i` for fetch/XHR, down to `PriorityThrottled` → `u=5, i`) for HTTP/2 and HTTP/3 stream scheduling and RFC 9218 `Priority` header generation.
 
 ## WebSocket and WebTransport
 

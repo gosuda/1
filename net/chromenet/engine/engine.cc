@@ -26,6 +26,7 @@
 #include "base/i18n/icu_util.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/synchronization/lock.h"
@@ -35,11 +36,14 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "net/base/net_errors.h"
+#include "net/base/network_delegate.h"
+#include "net/base/request_priority.h"
 #include "net/cert/cert_verifier.h"
 #include "net/cert/cert_verify_result.h"
 #include "net/cert/x509_certificate.h"
 #include "net/cookies/cookie_store.h"
 #include "net/http/http_network_session.h"
+#include "net/http/http_util.h"
 #include "net/proxy_resolution/proxy_config.h"
 #include "net/proxy_resolution/proxy_config_service_fixed.h"
 #include "net/proxy_resolution/proxy_config_with_annotation.h"
@@ -73,17 +77,26 @@ base::Thread* g_net_thread = nullptr;
 
 // The User-Agent of desktop Chrome with this engine's major version, in the reduced form Chrome
 // sends (https://www.chromium.org/updates/ua-reduction/).
-std::string DefaultUserAgent() {
+std::string DefaultUserAgent(std::string_view platform) {
+  std::string_view token;
+  if (platform == "windows") {
+    token = "Windows NT 10.0; Win64; x64";
+  } else if (platform == "macos") {
+    token = "Macintosh; Intel Mac OS X 10_15_7";
+  } else if (platform == "linux") {
+    token = "X11; Linux x86_64";
+  } else {
 #if BUILDFLAG(IS_WIN)
-  constexpr std::string_view kPlatform = "Windows NT 10.0; Win64; x64";
+    token = "Windows NT 10.0; Win64; x64";
 #elif BUILDFLAG(IS_MAC)
-  constexpr std::string_view kPlatform = "Macintosh; Intel Mac OS X 10_15_7";
+    token = "Macintosh; Intel Mac OS X 10_15_7";
 #else
-  constexpr std::string_view kPlatform = "X11; Linux x86_64";
+    token = "X11; Linux x86_64";
 #endif
-  return std::string("Mozilla/5.0 (") + std::string(kPlatform) +
-         ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" CHROMENET_CHROME_MAJOR
-         ".0.0.0 Safari/537.36";
+  }
+  return base::StrCat({"Mozilla/5.0 (", token,
+                       ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/", CHROMENET_CHROME_MAJOR,
+                       ".0.0.0 Safari/537.36"});
 }
 
 // Accepts every server certificate. Used only when the Go caller sets InsecureSkipVerify.
@@ -141,7 +154,7 @@ struct Registry {
     uint64_t generation = 0;
     base::TimeTicks idle_since;
   };
-  std::map<std::string, Entry> entries;
+  std::map<EngineConfig, Entry> entries;
 };
 
 Registry& GetRegistry() {
@@ -149,7 +162,7 @@ Registry& GetRegistry() {
   return *registry;
 }
 
-void EvictIdleContext(std::string key, uint64_t generation) {
+void EvictIdleContext(EngineConfig key, uint64_t generation) {
   Registry& registry = GetRegistry();
   scoped_refptr<SharedContext> dropped;
   {
@@ -191,40 +204,72 @@ scoped_refptr<base::SingleThreadTaskRunner> NetRunner() {
 }
 
 bool ParseEngineConfig(const char* data, size_t len, EngineConfig* out) {
-  for (std::string_view line : base::SplitStringPiece(std::string_view(data, len), "\n",
-                                                      base::TRIM_WHITESPACE,
-                                                      base::SPLIT_WANT_NONEMPTY)) {
-    size_t eq = line.find('=');
-    if (eq == std::string_view::npos) {
-      return false;
+  if (len > 0 && data == nullptr) {
+    return false;
+  }
+  std::string platform;
+  if (len > 0) {
+    for (std::string_view line : base::SplitStringPiece(std::string_view(data, len), "\n",
+                                                        base::KEEP_WHITESPACE,
+                                                        base::SPLIT_WANT_NONEMPTY)) {
+      if (!line.empty() && line.back() == '\r') {
+        line.remove_suffix(1);
+      }
+      size_t eq = line.find('=');
+      if (eq == std::string_view::npos) {
+        return false;
+      }
+      std::string_view key = line.substr(0, eq);
+      std::string_view value = line.substr(eq + 1);
+      if (key == "user_agent") {
+        if (!net::HttpUtil::IsValidHeaderValue(value)) {
+          return false;
+        }
+        out->user_agent = std::string(value);
+      } else if (key == "platform") {
+        if (!value.empty() && value != "windows" && value != "macos" && value != "linux") {
+          return false;
+        }
+        platform = std::string(value);
+      } else if (key == "accept_language") {
+        if (!net::HttpUtil::IsValidHeaderValue(value)) {
+          return false;
+        }
+        out->accept_language = std::string(value);
+      } else if (key == "proxy") {
+        for (char ch : value) {
+          unsigned char c = static_cast<unsigned char>(ch);
+          if (c < 0x20 || c == 0x7f) {
+            return false;
+          }
+        }
+        out->proxy = std::string(value);
+      } else if (key == "quic") {
+        if (!ParseBool(value, &out->quic)) {
+          return false;
+        }
+      } else if (key == "http2") {
+        if (!ParseBool(value, &out->http2)) {
+          return false;
+        }
+      } else if (key == "force_quic") {
+        if (!ParseBool(value, &out->force_quic)) {
+          return false;
+        }
+      } else if (key == "insecure_skip_verify") {
+        if (!ParseBool(value, &out->insecure_skip_verify)) {
+          return false;
+        }
+      } else {
+        return false;
+      }
     }
-    std::string_view key = line.substr(0, eq);
-    std::string_view value = line.substr(eq + 1);
-    if (key == "user_agent") {
-      out->user_agent = std::string(value);
-    } else if (key == "accept_language") {
-      out->accept_language = std::string(value);
-    } else if (key == "proxy") {
-      out->proxy = std::string(value);
-    } else if (key == "quic") {
-      if (!ParseBool(value, &out->quic)) {
-        return false;
-      }
-    } else if (key == "http2") {
-      if (!ParseBool(value, &out->http2)) {
-        return false;
-      }
-    } else if (key == "force_quic") {
-      if (!ParseBool(value, &out->force_quic)) {
-        return false;
-      }
-    } else if (key == "insecure_skip_verify") {
-      if (!ParseBool(value, &out->insecure_skip_verify)) {
-        return false;
-      }
-    } else {
-      return false;
-    }
+  }
+  if (out->user_agent.empty()) {
+    out->user_agent = DefaultUserAgent(platform);
+  }
+  if (out->accept_language.empty()) {
+    out->accept_language = "en-US,en;q=0.9";
   }
   return true;
 }
@@ -239,9 +284,9 @@ net::URLRequestContext* SharedContext::context() {
     return context_.get();
   }
   net::URLRequestContextBuilder builder;
-  builder.set_user_agent(config_.user_agent.empty() ? DefaultUserAgent() : config_.user_agent);
-  builder.set_accept_language(config_.accept_language.empty() ? "en-US,en;q=0.9"
-                                                               : config_.accept_language);
+  builder.set_user_agent(config_.user_agent);
+  builder.set_accept_language(config_.accept_language);
+  builder.set_network_delegate(CreateHeaderOrderNetworkDelegate());
   net::ProxyConfig proxy = net::ProxyConfig::CreateDirect();
   if (!config_.proxy.empty()) {
     proxy.proxy_rules().ParseFromString(config_.proxy);
@@ -314,32 +359,31 @@ chrome_engine_t* chrome_engine_create(const void* opts, size_t opts_len) {
   if (!chromenet::ParseEngineConfig(static_cast<const char*>(opts), opts_len, &config)) {
     return nullptr;
   }
-  std::string key(static_cast<const char*>(opts), opts_len);
   scoped_refptr<chromenet::SharedContext> shared;
   {
     chromenet::Registry& registry = chromenet::GetRegistry();
     base::AutoLock hold(registry.lock);
-    chromenet::Registry::Entry& entry = registry.entries[key];
+    chromenet::Registry::Entry& entry = registry.entries[config];
     if (!entry.shared) {
-      entry.shared = base::MakeRefCounted<chromenet::SharedContext>(std::move(config));
+      entry.shared = base::MakeRefCounted<chromenet::SharedContext>(config);
     }
     entry.engines++;
     entry.generation++;
     entry.idle_since = base::TimeTicks();
     shared = entry.shared;
   }
-  return new chrome_engine{std::move(key), std::move(shared)};
+  return new chrome_engine{std::move(config), std::move(shared)};
 }
 
 int32_t chrome_engine_destroy(chrome_engine_t* e) {
   std::vector<scoped_refptr<chromenet::SharedContext>> evicted;
   bool schedule_evict = false;
-  std::string key = e->key;
+  chromenet::EngineConfig key = std::move(e->key);
   uint64_t gen = 0;
   {
     chromenet::Registry& registry = chromenet::GetRegistry();
     base::AutoLock hold(registry.lock);
-    auto it = registry.entries.find(e->key);
+    auto it = registry.entries.find(key);
     if (it != registry.entries.end() && --it->second.engines == 0) {
       gen = ++it->second.generation;
       it->second.idle_since = base::TimeTicks::Now();
@@ -390,19 +434,50 @@ chrome_request_t* chrome_request_start(chrome_engine_t* e,
                                        size_t init_body_len,
                                        uint64_t* id) {
   *id = 0;
+  constexpr uint32_t kValidReqFlags = CHROME_REQ_CAN_REWIND | CHROME_REQ_BODY_COMPLETE |
+                                      CHROME_REQ_HEADER_ORDER | CHROME_REQ_PRIORITY_MASK;
   const bool can_rewind = (flags & CHROME_REQ_CAN_REWIND) != 0;
   const bool body_complete = (flags & CHROME_REQ_BODY_COMPLETE) != 0;
   auto core = base::MakeRefCounted<chromenet::RequestCore>();
   auto job = base::MakeRefCounted<chromenet::Job>(e->shared, core, can_rewind);
   auto* r = new chrome_request{core, job, 0};
+  const uint32_t prio_code = (flags & CHROME_REQ_PRIORITY_MASK) >> CHROME_REQ_PRIORITY_SHIFT;
+  net::RequestPriority priority = net::DEFAULT_PRIORITY;
+  switch (prio_code) {
+    case 0:
+      priority = net::DEFAULT_PRIORITY;
+      break;
+    case 1:
+      priority = net::THROTTLED;
+      break;
+    case 2:
+      priority = net::IDLE;
+      break;
+    case 3:
+      priority = net::LOWEST;
+      break;
+    case 4:
+      priority = net::LOW;
+      break;
+    case 5:
+      priority = net::MEDIUM;
+      break;
+    case 6:
+      priority = net::HIGHEST;
+      break;
+    default:
+      core->Finish(net::ERR_INVALID_ARGUMENT);
+      return r;
+  }
   chromenet::RequestParams params;
-  if (body_len < -1 ||
+  if ((flags & ~kValidReqFlags) != 0 || body_len < -1 ||
       (body_complete && (body_len < 0 || static_cast<uint64_t>(body_len) != init_body_len)) ||
       (!body_complete && init_body_len != 0) ||
-      !chromenet::ParseRequestHead(static_cast<const char*>(head), head_len, &params)) {
+      !chromenet::ParseRequestHead(static_cast<const char*>(head), head_len, flags, &params)) {
     core->Finish(net::ERR_INVALID_ARGUMENT);
     return r;
   }
+  params.priority = priority;
   params.body_len = body_len;
   params.can_rewind = can_rewind;
   params.body_complete = body_complete;
@@ -498,6 +573,10 @@ const char* chrome_net_error_name(int32_t error) {
     name.erase(0, 5);
   }
   return name.c_str();
+}
+
+const char* chrome_net_version(void) {
+  return CHROMENET_CHROME_VERSION;
 }
 
 int32_t chrome_request_destroy(chrome_request_t* r) {

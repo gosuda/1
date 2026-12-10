@@ -3,15 +3,27 @@ package client
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
+
+	"gosuda.org/chromenet/internal/embedded"
 )
 
-// Default browser headers reflecting Chrome 131.
+// Platform values for Options.Platform.
 const (
-	DefaultUserAgent               = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	DefaultSecChUa                 = `"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"`
+	PlatformWindows = "windows"
+	PlatformMacOS   = "macos"
+	PlatformLinux   = "linux"
+)
+
+// Default browser headers matching the embedded Chromium version and host OS.
+const (
+	DefaultUserAgent               = "Mozilla/5.0 (" + defaultPlatformUA + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + embedded.ChromiumMajor + ".0.0.0 Safari/537.36"
+	DefaultSecChUa                 = embedded.ChromiumSecChUa
 	DefaultSecChUaMobile           = "?0"
-	DefaultSecChUaPlatform         = `"Linux"`
+	DefaultSecChUaPlatform         = defaultPlatformSecChUa
 	DefaultUpgradeInsecureRequests = "1"
 	DefaultAccept                  = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
 	DefaultSecFetchSite            = "none"
@@ -21,6 +33,81 @@ const (
 	DefaultAcceptEncoding          = "gzip, deflate, br, zstd"
 	DefaultAcceptLanguage          = "en-US,en;q=0.9"
 )
+
+var chromeMajor int
+
+func init() {
+	m, err := parseChromeMajor(embedded.ChromiumVersion)
+	if err != nil {
+		panic(err)
+	}
+	chromeMajor = m
+}
+
+func parseChromeMajor(version string) (int, error) {
+	head, _, _ := strings.Cut(version, ".")
+	if head == "" {
+		return 0, fmt.Errorf("chromenet: invalid embedded Chromium version %q", version)
+	}
+	n, err := strconv.Atoi(head)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("chromenet: invalid embedded Chromium major version in %q", version)
+	}
+	return n, nil
+}
+
+// chromeSecChUaForMajor reproduces Chromium's deterministic GREASE brand and permutation
+// (components/embedder_support/user_agent_utils.cc).
+func chromeSecChUaForMajor(major int) string {
+	if major < 0 {
+		major = 0
+	}
+	greaseyChars := [11]string{" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"}
+	greasedVersions := [3]string{"8", "99", "24"}
+	orders := [6][3]int{
+		{0, 1, 2},
+		{0, 2, 1},
+		{1, 0, 2},
+		{1, 2, 0},
+		{2, 0, 1},
+		{2, 1, 0},
+	}
+	majStr := strconv.Itoa(major)
+	greaseyBrand := "Not" + greaseyChars[major%len(greaseyChars)] + "A" + greaseyChars[(major+1)%len(greaseyChars)] + "Brand"
+	greaseyVer := greasedVersions[major%len(greasedVersions)]
+	brands := [3][2]string{
+		{greaseyBrand, greaseyVer},
+		{"Chromium", majStr},
+		{"Google Chrome", majStr},
+	}
+	var shuffled [3][2]string
+	for i, pos := range orders[major%len(orders)] {
+		shuffled[pos] = brands[i]
+	}
+	return fmt.Sprintf(`"%s";v="%s", "%s";v="%s", "%s";v="%s"`,
+		shuffled[0][0], shuffled[0][1],
+		shuffled[1][0], shuffled[1][1],
+		shuffled[2][0], shuffled[2][1],
+	)
+}
+
+// ChromeVersion returns the full Chromium version of the embedded engine (e.g. "157.0.8103.78").
+// When HQQ_CHROME_NET_SERVER overrides the embedded binary, use (*Client).ChromeNetVersion() to
+// query the running worker.
+func ChromeVersion() string {
+	return embedded.ChromiumVersion
+}
+
+// ChromeMajor returns the Chromium major version of the embedded engine (e.g. 157).
+func ChromeMajor() int {
+	return chromeMajor
+}
+
+// ChromeSecChUa returns the Sec-CH-UA header value (including Chromium's deterministic GREASE
+// brand and permutation) for the embedded Chromium version.
+func ChromeSecChUa() string {
+	return embedded.ChromiumSecChUa
+}
 
 // TLS Cipher Suites (15 BoringSSL suites in authentic Chrome order).
 const (
@@ -41,8 +128,8 @@ const (
 	TLS_RSA_WITH_AES_256_CBC_SHA           uint16 = 0x0035
 
 	// Key Exchange / Supported Groups
-	GroupX25519MLKEM768   uint16 = 0x6399 // Post-Quantum ML-KEM-768 hybrid
-	GroupX25519KyberDraft uint16 = 0x11ec // Kyber768 draft
+	GroupX25519MLKEM768   uint16 = 0x11ec // Post-Quantum ML-KEM-768 hybrid (IANA 4588)
+	GroupX25519KyberDraft uint16 = 0x6399 // Legacy Kyber768 draft (25497)
 	GroupX25519           uint16 = 0x001d // X25519
 	GroupSecp256r1        uint16 = 0x0017 // NIST P-256
 	GroupSecp384r1        uint16 = 0x0018 // NIST P-384
@@ -77,7 +164,10 @@ var GoldenSupportedGroups = []uint16{
 
 // JA3 / JA4 Fingerprint specifications
 const (
-	GoldenChromeJA3String = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17513,25497-29-23-24,0"
+	// Note: Chromium permutes TLS extension order per ClientHello, so raw JA3 hashes vary
+	// across handshakes; this string reflects the canonical non-GREASE cipher suites,
+	// extensions (including ALPS 17613 and ECH 65037), and supported groups (X25519MLKEM768 = 4588).
+	GoldenChromeJA3String = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613-65037,4588-29-23-24,0"
 	GoldenChromeJA4Prefix = "t13d"
 )
 
@@ -156,8 +246,8 @@ const (
 // GoldenH3PseudoHeaderOrder defines the exact HTTP/3 pseudo-header order in Chrome.
 var GoldenH3PseudoHeaderOrder = []string{
 	":method",
-	":scheme",
 	":authority",
+	":scheme",
 	":path",
 }
 

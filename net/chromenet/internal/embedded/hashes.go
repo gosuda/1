@@ -9,6 +9,11 @@ const (
 	Version = "v0.2.101570810307801"
 	// ChromiumVersion is the Chromium release whose network stack they contain.
 	ChromiumVersion = "157.0.8103.78"
+	// ChromiumMajor is the Chromium major version string (e.g. "157").
+	ChromiumMajor = "157"
+	// ChromiumSecChUa is the Sec-CH-UA header value (including Chromium's deterministic GREASE
+	// brand and permutation) for ChromiumMajor.
+	ChromiumSecChUa = `"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"`
 )
 
 // ReleaseHashes maps "<GOOS>/<GOARCH>" to the SHA-256 digest of the embedded

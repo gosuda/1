@@ -28,6 +28,28 @@ type WebTransportSession = client.WebTransportSession
 // WebSocketConn defines the WebSocket client interface.
 type WebSocketConn = client.WebSocketConn
 
+// RequestPriority controls Chromium's net::RequestPriority for HTTP/2 and HTTP/3 stream
+// scheduling and RFC 9218 Priority header generation.
+type RequestPriority = client.RequestPriority
+
+// Platform values for Options.Platform.
+const (
+	PlatformWindows = client.PlatformWindows
+	PlatformMacOS   = client.PlatformMacOS
+	PlatformLinux   = client.PlatformLinux
+)
+
+// Request priorities for WithRequestPriority.
+const (
+	PriorityDefault   = client.PriorityDefault
+	PriorityThrottled = client.PriorityThrottled
+	PriorityIdle      = client.PriorityIdle
+	PriorityLowest    = client.PriorityLowest
+	PriorityLow       = client.PriorityLow
+	PriorityMedium    = client.PriorityMedium
+	PriorityHighest   = client.PriorityHighest
+)
+
 // WebSocket message types.
 const (
 	TextMessage   = client.TextMessage
@@ -40,6 +62,35 @@ const (
 // NewTransport constructs a new Transport configured with the given Options.
 func NewTransport(opts Options) *Transport {
 	return client.NewTransport(opts)
+}
+
+// ChromeVersion returns the full Chromium version of the embedded engine (e.g. "157.0.8103.78").
+func ChromeVersion() string {
+	return client.ChromeVersion()
+}
+
+// ChromeMajor returns the Chromium major version of the embedded engine (e.g. 157).
+func ChromeMajor() int {
+	return client.ChromeMajor()
+}
+
+// ChromeSecChUa returns the Sec-CH-UA header value (including Chromium's deterministic GREASE
+// brand and permutation) for the embedded Chromium version.
+func ChromeSecChUa() string {
+	return client.ChromeSecChUa()
+}
+
+// WithHeaderOrder returns a copy of ctx instructing Transport.RoundTrip to emit request headers
+// in the given order (matched case-insensitively). Calling WithHeaderOrder(ctx) with no arguments
+// resets any inherited custom order back to Chrome's default.
+func WithHeaderOrder(ctx context.Context, order ...string) context.Context {
+	return client.WithHeaderOrder(ctx, order...)
+}
+
+// WithRequestPriority returns a copy of ctx with the given Chromium RequestPriority for
+// Transport.RoundTrip. Passing PriorityDefault resets an inherited priority back to default.
+func WithRequestPriority(ctx context.Context, p RequestPriority) context.Context {
+	return client.WithRequestPriority(ctx, p)
 }
 
 // DialWebTransportHeader is DialWebTransport with extra CONNECT request headers.

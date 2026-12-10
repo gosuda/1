@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -182,22 +183,21 @@ func (s *engineSession) release() {
 	_ = s.main.Close()
 }
 
-// connectHead encodes "URL\n" and one "Name: value\n" line per header.
+// connectHead encodes "URL\n" and deterministic "Name: value\n" header lines.
 func connectHead(rawURL string, header http.Header) ([]byte, error) {
-	if strings.ContainsAny(rawURL, " \r\n") {
+	if strings.ContainsAny(rawURL, " \r\n\x00") {
 		return nil, fmt.Errorf("chromenet: invalid URL %q", rawURL)
 	}
-	var b strings.Builder
+	var b bytes.Buffer
 	b.WriteString(rawURL)
 	b.WriteByte('\n')
-	for name, values := range header {
-		v := strings.Join(values, ", ")
-		if strings.ContainsAny(name, ":\r\n") || strings.ContainsAny(v, "\r\n") {
-			return nil, fmt.Errorf("chromenet: invalid header %q", name)
-		}
-		b.WriteString(name + ": " + v + "\n")
+	if err := appendNormalizedHeaders(&b, header, false); err != nil {
+		return nil, err
 	}
-	return []byte(b.String()), nil
+	if b.Len() > int(CHROME_NET_MAX_HEAD) {
+		return nil, fmt.Errorf("chromenet: connect head size %d exceeds max %d", b.Len(), CHROME_NET_MAX_HEAD)
+	}
+	return b.Bytes(), nil
 }
 
 // parseWebSocketHead decodes "CODE SUBPROTOCOL\nName: value\n...".
