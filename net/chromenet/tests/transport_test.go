@@ -6,6 +6,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,13 +16,20 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 
 	"gosuda.org/chromenet/client"
 )
@@ -1202,5 +1211,848 @@ func TestTransport_HTTP2StreamingUpload(t *testing.T) {
 	}
 	if want := fmt.Sprintf("%d %s", len(payload), sha256Hex(payload)); string(body) != want {
 		t.Errorf("server received %q; want %q", body, want)
+	}
+}
+
+type h2CapturedRequest struct {
+	Fields     []hpack.HeaderField
+	RemoteAddr string
+}
+
+func (c h2CapturedRequest) names() []string {
+	out := make([]string, len(c.Fields))
+	for i, f := range c.Fields {
+		out[i] = f.Name
+	}
+	return out
+}
+
+func (c h2CapturedRequest) get(name string) (string, bool) {
+	for _, f := range c.Fields {
+		if f.Name == name {
+			return f.Value, true
+		}
+	}
+	return "", false
+}
+
+// startRawH2Server starts a TLS HTTP/2 server that captures exact wire header order (including
+// CONTINUATION reassembly via MetaHeadersFrame) for every request.
+func startRawH2Server(t *testing.T) (string, func() []h2CapturedRequest) {
+	t.Helper()
+	cert := selfSignedCert(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2"},
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+
+	var (
+		mu       sync.Mutex
+		captured []h2CapturedRequest
+		conns    []net.Conn
+		closed   bool
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				_ = c.Close()
+				return
+			}
+			conns = append(conns, c)
+			mu.Unlock()
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				preface := make([]byte, len(http2.ClientPreface))
+				if _, err := io.ReadFull(conn, preface); err != nil {
+					return
+				}
+				if string(preface) != http2.ClientPreface {
+					return
+				}
+				fr := http2.NewFramer(conn, conn)
+				fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+				fr.SetMaxReadFrameSize(1 << 20)
+				if err := fr.WriteSettings(
+					http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: 128},
+					http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: 1 << 20},
+				); err != nil {
+					return
+				}
+				var hbuf bytes.Buffer
+				henc := hpack.NewEncoder(&hbuf)
+				sendOK := func(streamID uint32) error {
+					hbuf.Reset()
+					_ = henc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+					_ = henc.WriteField(hpack.HeaderField{Name: "content-type", Value: "text/plain"})
+					if err := fr.WriteHeaders(http2.HeadersFrameParam{
+						StreamID:      streamID,
+						BlockFragment: hbuf.Bytes(),
+						EndHeaders:    true,
+					}); err != nil {
+						return err
+					}
+					return fr.WriteData(streamID, true, []byte("ok"))
+				}
+				pending := make(map[uint32]h2CapturedRequest)
+				for {
+					f, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					switch f := f.(type) {
+					case *http2.SettingsFrame:
+						if !f.IsAck() {
+							if err := fr.WriteSettingsAck(); err != nil {
+								return
+							}
+						}
+					case *http2.PingFrame:
+						if !f.IsAck() {
+							if err := fr.WritePing(true, f.Data); err != nil {
+								return
+							}
+						}
+					case *http2.MetaHeadersFrame:
+						fields := make([]hpack.HeaderField, len(f.Fields))
+						copy(fields, f.Fields)
+						rec := h2CapturedRequest{Fields: fields, RemoteAddr: conn.RemoteAddr().String()}
+						if f.StreamEnded() {
+							mu.Lock()
+							captured = append(captured, rec)
+							mu.Unlock()
+							if err := sendOK(f.StreamID); err != nil {
+								return
+							}
+						} else {
+							pending[f.StreamID] = rec
+						}
+					case *http2.DataFrame:
+						if n := uint32(len(f.Data())); n > 0 {
+							_ = fr.WriteWindowUpdate(0, n)
+							_ = fr.WriteWindowUpdate(f.StreamID, n)
+						}
+						if f.StreamEnded() {
+							if rec, ok := pending[f.StreamID]; ok {
+								delete(pending, f.StreamID)
+								mu.Lock()
+								captured = append(captured, rec)
+								mu.Unlock()
+							}
+							if err := sendOK(f.StreamID); err != nil {
+								return
+							}
+						}
+					}
+				}
+			}(c)
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		closed = true
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+
+	getCaptured := func() []h2CapturedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]h2CapturedRequest, len(captured))
+		copy(out, captured)
+		return out
+	}
+	return "https://" + ln.Addr().String(), getCaptured
+}
+
+func TestTransport_Referer(t *testing.T) {
+	baseURL, getH2 := startRawH2Server(t)
+
+	// Plain HTTP/1.1 server for HTTPS -> HTTP downgrade test.
+	var (
+		http1Mu  sync.Mutex
+		http1Ref string
+	)
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http1Mu.Lock()
+		http1Ref = r.Header.Get("Referer")
+		http1Mu.Unlock()
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer plainSrv.Close()
+
+	tr := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true})
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	// 1. Same-origin, cross-origin, sanitization (credentials/fragment/bare origin/>4096B/invalid), multi-value.
+	cases := []struct {
+		name      string
+		rawValues []string
+		want      string
+		wantFound bool
+	}{
+		{"same-origin", []string{baseURL + "/from?x=1"}, baseURL + "/from?x=1", true},
+		{"cross-origin", []string{"https://origin.example/page?q=1"}, "https://origin.example/page?q=1", true},
+		{"strip-user-and-fragment", []string{"https://user:secret@example.com/path?a=1#frag"}, "https://example.com/path?a=1", true},
+		{"bare-origin-trailing-slash", []string{"https://bare.example"}, "https://bare.example/", true},
+		{"over-4096-truncates-to-origin", []string{"https://long.example/" + strings.Repeat("a", 4200)}, "https://long.example/", true},
+		{"non-http-omitted", []string{"javascript:alert(1)"}, "", false},
+		{"invalid-url-omitted", []string{"not a valid url"}, "", false},
+		{"multi-value-first-only", []string{"https://first.example/a", "https://second.example/b"}, "https://first.example/a", true},
+	}
+	for i, tc := range cases {
+		req := newRequest(t, ctx, http.MethodGet, baseURL+"/"+tc.name, nil)
+		req.Header["Referer"] = tc.rawValues
+		resp, _ := roundTrip(t, tr, req)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status = %d; want 200", tc.name, resp.StatusCode)
+		}
+		caps := getH2()
+		if len(caps) != i+1 {
+			t.Fatalf("%s: captured %d requests; want %d", tc.name, len(caps), i+1)
+		}
+		got, found := caps[i].get("referer")
+		if found != tc.wantFound || got != tc.want {
+			t.Errorf("%s: referer = (%q, %v); want (%q, %v)", tc.name, got, found, tc.want, tc.wantFound)
+		}
+	}
+
+	// 2. HTTPS -> HTTP downgrade preserves Referer under NEVER_CLEAR.
+	downgradeReq := newRequest(t, ctx, http.MethodGet, plainSrv.URL+"/downgrade", nil)
+	downgradeReq.Header.Set("Referer", "https://secure.example/checkout")
+	resp, _ := roundTrip(t, tr, downgradeReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("downgrade status = %d; want 200", resp.StatusCode)
+	}
+	http1Mu.Lock()
+	gotDowngrade := http1Ref
+	http1Mu.Unlock()
+	if gotDowngrade != "https://secure.example/checkout" {
+		t.Errorf("HTTPS->HTTP downgrade Referer = %q; want %q", gotDowngrade, "https://secure.example/checkout")
+	}
+}
+
+func TestTransport_HTTP2ChromeHeaderOrder(t *testing.T) {
+	baseURL, getH2 := startRawH2Server(t)
+	tr := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true})
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	wantOrder := []string{
+		":method",
+		":authority",
+		":scheme",
+		":path",
+		"content-length",
+		"sec-ch-ua",
+		"sec-ch-ua-mobile",
+		"sec-ch-ua-platform",
+		"user-agent",
+		"content-type",
+		"accept",
+		"origin",
+		"sec-fetch-site",
+		"sec-fetch-mode",
+		"sec-fetch-dest",
+		"referer",
+		"accept-encoding",
+		"accept-language",
+		"cookie",
+		"priority",
+	}
+
+	for i := 0; i < 10; i++ {
+		req := newRequest(t, ctx, http.MethodPost, baseURL+"/repro", strings.NewReader("hello=world"))
+		req.Header.Set("Referer", "https://origin.example/form")
+		req.Header.Set("Sec-Ch-Ua", client.ChromeSecChUa())
+		req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
+		req.Header.Set("Sec-Ch-Ua-Platform", client.DefaultSecChUaPlatform)
+		req.Header.Set("Origin", "https://origin.example")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "*/*")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+		req.Header.Set("Cookie", "sid=abc")
+		req.Header.Set("Priority", "u=1, i")
+		// Intentionally omit User-Agent, Accept-Encoding, Accept-Language so Chromium injects them.
+		resp, _ := roundTrip(t, tr, req)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("iter %d: status = %d", i, resp.StatusCode)
+		}
+	}
+
+	caps := getH2()
+	if len(caps) != 10 {
+		t.Fatalf("captured %d requests; want 10", len(caps))
+	}
+	for i, cap := range caps {
+		got := cap.names()
+		if !slices.Equal(got, wantOrder) {
+			t.Fatalf("iter %d header order mismatch:\ngot:  %v\nwant: %v", i, got, wantOrder)
+		}
+	}
+}
+
+func TestTransport_WithHeaderOrder(t *testing.T) {
+	baseURL, getH2 := startRawH2Server(t)
+	tr := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true})
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	// 1. Custom order moving engine-injected headers (accept-encoding, referer, user-agent, accept-language) first.
+	customCtx := client.WithHeaderOrder(ctx, "accept-encoding", "referer", "x-beta", "user-agent", "accept-language")
+	req1 := newRequest(t, customCtx, http.MethodGet, baseURL+"/custom", nil)
+	req1.Header.Set("Referer", "https://ref.example/page")
+	req1.Header.Set("X-Beta", "b")
+	req1.Header.Set("X-Alpha", "a")
+	req1.Header.Set("Cookie", "k=v")
+	roundTrip(t, tr, req1)
+
+	// 2. Child context WithHeaderOrder(customCtx) (0 args) resets back to Chrome default order.
+	resetCtx := client.WithHeaderOrder(customCtx)
+	req2 := newRequest(t, resetCtx, http.MethodGet, baseURL+"/reset", nil)
+	req2.Header.Set("Referer", "https://ref.example/page")
+	req2.Header.Set("X-Beta", "b")
+	req2.Header.Set("X-Alpha", "a")
+	req2.Header.Set("Cookie", "k=v")
+	roundTrip(t, tr, req2)
+
+	// 3. Large header set (>300 custom headers + extra sec-ch-* headers) exercises CONTINUATION
+	// frames and proves default Chrome mode has no 256-header cap.
+	req3 := newRequest(t, ctx, http.MethodGet, baseURL+"/large", nil)
+	for i := 0; i < 310; i++ {
+		req3.Header.Set(fmt.Sprintf("X-Custom-%03d", i), "value")
+	}
+	req3.Header.Set("Sec-Ch-Viewport-Width", "1920")
+	req3.Header.Set("Sec-Ch-Dpr", "2")
+	req3.Header.Set("Cookie", "big=1")
+	roundTrip(t, tr, req3)
+
+	caps := getH2()
+	if len(caps) != 3 {
+		t.Fatalf("captured %d requests; want 3", len(caps))
+	}
+
+	wantCustom := []string{
+		":method", ":authority", ":scheme", ":path",
+		"accept-encoding", "referer", "x-beta", "user-agent", "accept-language",
+		"x-alpha", "cookie", "priority",
+	}
+	if got := caps[0].names(); !slices.Equal(got, wantCustom) {
+		t.Errorf("custom order mismatch:\ngot:  %v\nwant: %v", got, wantCustom)
+	}
+
+	wantReset := []string{
+		":method", ":authority", ":scheme", ":path",
+		"user-agent", "x-alpha", "x-beta", "referer", "accept-encoding", "accept-language", "cookie", "priority",
+	}
+	if got := caps[1].names(); !slices.Equal(got, wantReset) {
+		t.Errorf("reset order mismatch:\ngot:  %v\nwant: %v", got, wantReset)
+	}
+
+	largeNames := caps[2].names()
+	// Verify sec-ch-* precede user-agent, user-agent precedes x-custom-000..309 in sorted order, and cookie follows accept-language.
+	idxDpr := slices.Index(largeNames, "sec-ch-dpr")
+	idxVp := slices.Index(largeNames, "sec-ch-viewport-width")
+	idxUA := slices.Index(largeNames, "user-agent")
+	idxFirst := slices.Index(largeNames, "x-custom-000")
+	idxLast := slices.Index(largeNames, "x-custom-309")
+	idxCookie := slices.Index(largeNames, "cookie")
+	if !(idxDpr >= 0 && idxDpr < idxVp && idxVp < idxUA && idxUA < idxFirst && idxFirst+309 == idxLast && idxLast < idxCookie) {
+		t.Errorf("large header ordering invariant violated: dpr=%d vp=%d ua=%d first=%d last=%d cookie=%d total=%d",
+			idxDpr, idxVp, idxUA, idxFirst, idxLast, idxCookie, len(largeNames))
+	}
+}
+
+func TestTransport_HTTP1RawHeaderOrder(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	var (
+		mu      sync.Mutex
+		headers [][]string
+		aeVals  []string
+		conns   []net.Conn
+		closed  bool
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				_ = c.Close()
+				return
+			}
+			conns = append(conns, c)
+			mu.Unlock()
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if !strings.HasPrefix(line, "GET ") {
+						return
+					}
+					var names []string
+					var ae string
+					for {
+						hl, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						hl = strings.TrimRight(hl, "\r\n")
+						if hl == "" {
+							break
+						}
+						k, v, ok := strings.Cut(hl, ":")
+						if ok {
+							lk := strings.ToLower(strings.TrimSpace(k))
+							names = append(names, lk)
+							if lk == "accept-encoding" {
+								ae = strings.TrimSpace(v)
+							}
+						}
+					}
+					mu.Lock()
+					headers = append(headers, names)
+					aeVals = append(aeVals, ae)
+					mu.Unlock()
+					if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		closed = true
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+
+	tr := newTransport(t, client.Options{DisableHTTP2: true, DisableQUIC: true})
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	for i := 0; i < 5; i++ {
+		req := newRequest(t, ctx, http.MethodGet, "http://"+ln.Addr().String()+"/h1", nil)
+		req.Header.Set("Referer", "https://ref.example/h1")
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("Cookie", "c=1")
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-Site", "none")
+		resp, _ := roundTrip(t, tr, req)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("iter %d: status = %d", i, resp.StatusCode)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(headers) != 5 {
+		t.Fatalf("captured %d HTTP/1.1 requests; want 5", len(headers))
+	}
+	for i := 1; i < len(headers); i++ {
+		if !slices.Equal(headers[i], headers[0]) {
+			t.Fatalf("HTTP/1.1 header order varied on iter %d:\ngot:  %v\nwant: %v", i, headers[i], headers[0])
+		}
+	}
+	wantSubseq := []string{"host", "connection", "user-agent", "accept", "sec-fetch-site", "sec-fetch-mode", "referer", "accept-encoding", "accept-language", "cookie"}
+	if !slices.Equal(headers[0], wantSubseq) {
+		t.Errorf("HTTP/1.1 raw header order mismatch:\ngot:  %v\nwant: %v", headers[0], wantSubseq)
+	}
+	// Chromium treats 127.0.0.1 as a secure context (IsLocalhost), so brotli and zstd are advertised.
+	if aeVals[0] != "gzip, deflate, br, zstd" {
+		t.Errorf("HTTP/1.1 Accept-Encoding = %q; want %q", aeVals[0], "gzip, deflate, br, zstd")
+	}
+}
+
+func TestTransport_OptionsPlatformAndContextSharing(t *testing.T) {
+	baseURL, getH2 := startRawH2Server(t)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	verRe := regexp.MustCompile(`Chrome/(\d+)\.0\.0\.0 Safari/537\.36$`)
+	cases := []struct {
+		platform  string
+		wantToken string
+	}{
+		{client.PlatformWindows, "Windows NT 10.0; Win64; x64"},
+		{client.PlatformMacOS, "Macintosh; Intel Mac OS X 10_15_7"},
+		{client.PlatformLinux, "X11; Linux x86_64"},
+	}
+	for i, tc := range cases {
+		tr := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true, Platform: tc.platform})
+		roundTrip(t, tr, newRequest(t, ctx, http.MethodGet, baseURL+"/plat/"+tc.platform, nil))
+		caps := getH2()
+		ua, ok := caps[i].get("user-agent")
+		if !ok {
+			t.Fatalf("%s: missing user-agent", tc.platform)
+		}
+		if !strings.Contains(ua, "("+tc.wantToken+")") {
+			t.Errorf("%s: User-Agent = %q; want OS token %q", tc.platform, ua, tc.wantToken)
+		}
+		m := verRe.FindStringSubmatch(ua)
+		if len(m) != 2 {
+			t.Fatalf("%s: User-Agent %q did not match Chrome/<major>.0.0.0", tc.platform, ua)
+		}
+		if os.Getenv("HQQ_CHROME_NET_SERVER") == "" {
+			if wantMajor := strconv.Itoa(client.ChromeMajor()); m[1] != wantMajor {
+				t.Errorf("%s: UA major = %q; want embedded %q", tc.platform, m[1], wantMajor)
+			}
+		}
+	}
+
+	// Explicit Options.UserAgent takes precedence over Options.Platform.
+	customTr := newTransport(t, client.Options{
+		InsecureSkipVerify: true,
+		DisableQUIC:        true,
+		UserAgent:          "CustomUA/1.0",
+		Platform:           client.PlatformWindows,
+	})
+	roundTrip(t, customTr, newRequest(t, ctx, http.MethodGet, baseURL+"/override", nil))
+	if ua, _ := getH2()[3].get("user-agent"); ua != "CustomUA/1.0" {
+		t.Errorf("UserAgent override got %q; want CustomUA/1.0", ua)
+	}
+
+	// Options{} and Options{Platform: hostPlatform} normalize to the same EngineConfig key and
+	// share the same URLRequestContext (same TCP/H2 RemoteAddr).
+	hostPlatform := client.PlatformLinux
+	switch runtime.GOOS {
+	case "windows":
+		hostPlatform = client.PlatformWindows
+	case "darwin":
+		hostPlatform = client.PlatformMacOS
+	}
+	trDefault := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true})
+	trHost := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true, Platform: hostPlatform})
+	roundTrip(t, trDefault, newRequest(t, ctx, http.MethodGet, baseURL+"/share1", nil))
+	roundTrip(t, trHost, newRequest(t, ctx, http.MethodGet, baseURL+"/share2", nil))
+	caps := getH2()
+	if caps[4].RemoteAddr != caps[5].RemoteAddr {
+		t.Errorf("default and explicit host platform did not share H2 connection: %q vs %q",
+			caps[4].RemoteAddr, caps[5].RemoteAddr)
+	}
+}
+
+func TestTransport_RequestPriority(t *testing.T) {
+	baseURL, getH2 := startRawH2Server(t)
+	tr := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true})
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		ctx  context.Context
+		want string
+	}{
+		{"highest", client.WithRequestPriority(ctx, client.PriorityHighest), "u=0, i"},
+		{"medium", client.WithRequestPriority(ctx, client.PriorityMedium), "u=1, i"},
+		{"low", client.WithRequestPriority(ctx, client.PriorityLow), "u=2, i"},
+		{"lowest", client.WithRequestPriority(ctx, client.PriorityLowest), "i"},
+		{"default", client.WithRequestPriority(ctx, client.PriorityDefault), "i"},
+		{"idle", client.WithRequestPriority(ctx, client.PriorityIdle), "u=4, i"},
+		{"throttled", client.WithRequestPriority(ctx, client.PriorityThrottled), "u=5, i"},
+		{"reset-child", client.WithRequestPriority(client.WithRequestPriority(ctx, client.PriorityHighest), client.PriorityDefault), "i"},
+	}
+	for i, tc := range cases {
+		roundTrip(t, tr, newRequest(t, tc.ctx, http.MethodGet, baseURL+"/prio/"+tc.name, nil))
+		got, ok := getH2()[i].get("priority")
+		if !ok || got != tc.want {
+			t.Errorf("%s: priority header = (%q, %v); want (%q, true)", tc.name, got, ok, tc.want)
+		}
+	}
+
+	// Explicit caller Priority header is preserved.
+	req := newRequest(t, client.WithRequestPriority(ctx, client.PriorityMedium), http.MethodGet, baseURL+"/prio/explicit", nil)
+	req.Header.Set("Priority", "u=0")
+	roundTrip(t, tr, req)
+	if got, ok := getH2()[len(cases)].get("priority"); !ok || got != "u=0" {
+		t.Errorf("explicit Priority = (%q, %v); want (\"u=0\", true)", got, ok)
+	}
+}
+
+func TestTransport_HTTP3RefererPlatformPriority(t *testing.T) {
+	type seenReq struct {
+		referer  string
+		ua       string
+		priority string
+	}
+	var (
+		mu   sync.Mutex
+		seen []seenReq
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/h3", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, seenReq{
+			referer:  r.Header.Get("Referer"),
+			ua:       r.Header.Get("User-Agent"),
+			priority: r.Header.Get("Priority"),
+		})
+		mu.Unlock()
+		_, _ = io.WriteString(w, "h3-ok")
+	})
+	h3srv := &http3.Server{
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{selfSignedCert(t)},
+			NextProtos:   []string{http3.NextProtoH3},
+		},
+		Handler: mux,
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	go func() { _ = h3srv.Serve(udp) }()
+	t.Cleanup(func() {
+		_ = h3srv.Close()
+		_ = udp.Close()
+	})
+	target := "https://127.0.0.1:" + strconv.Itoa(udp.LocalAddr().(*net.UDPAddr).Port) + "/h3"
+
+	tr := newTransport(t, client.Options{
+		InsecureSkipVerify: true,
+		ForceHTTP3:         true,
+		Platform:           client.PlatformWindows,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	for _, prio := range []client.RequestPriority{client.PriorityHighest, client.PriorityMedium} {
+		req := newRequest(t, client.WithRequestPriority(ctx, prio), http.MethodGet, target, nil)
+		req.Header.Set("Referer", "https://ref.example/h3")
+		resp, body := roundTrip(t, tr, req)
+		if resp.ProtoMajor != 3 || string(body) != "h3-ok" {
+			t.Fatalf("HTTP/3 got proto=%d body=%q", resp.ProtoMajor, body)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("HTTP/3 server saw %d requests; want 2", len(seen))
+	}
+	wantPrios := []string{"u=0, i", "u=1, i"}
+	for i, s := range seen {
+		if s.referer != "https://ref.example/h3" {
+			t.Errorf("H3[%d] Referer = %q; want https://ref.example/h3", i, s.referer)
+		}
+		if !strings.Contains(s.ua, "(Windows NT 10.0; Win64; x64)") {
+			t.Errorf("H3[%d] User-Agent = %q; want Windows token", i, s.ua)
+		}
+		if s.priority != wantPrios[i] {
+			t.Errorf("H3[%d] Priority = %q; want %q", i, s.priority, wantPrios[i])
+		}
+	}
+}
+
+func TestTransport_TLSClientHelloInvariants(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	helloCh := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		hdr := make([]byte, 5)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		payload := make([]byte, recLen)
+		if _, err := io.ReadFull(c, payload); err != nil {
+			return
+		}
+		helloCh <- payload
+		_ = ln.Close()
+	}()
+
+	tr := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = tr.RoundTrip(newRequest(t, ctx, http.MethodGet, "https://"+ln.Addr().String()+"/", nil))
+
+	var payload []byte
+	select {
+	case payload = <-helloCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for TLS ClientHello")
+	}
+
+	// Parse TLS Handshake ClientHello (type 0x01).
+	if len(payload) < 42 || payload[0] != 0x01 {
+		t.Fatalf("not a ClientHello handshake message (len=%d type=0x%02x)", len(payload), payload[0])
+	}
+	off := 4 + 2 + 32 // handshake header (4) + legacy_version (2) + random (32)
+	if off >= len(payload) {
+		t.Fatal("truncated ClientHello before session_id")
+	}
+	sessLen := int(payload[off])
+	off += 1 + sessLen
+	if off+2 > len(payload) {
+		t.Fatal("truncated ClientHello before cipher_suites")
+	}
+	csLen := int(binary.BigEndian.Uint16(payload[off : off+2]))
+	off += 2 + csLen
+	if off+1 > len(payload) {
+		t.Fatal("truncated ClientHello before compression_methods")
+	}
+	compLen := int(payload[off])
+	off += 1 + compLen
+	if off+2 > len(payload) {
+		t.Fatal("truncated ClientHello before extensions")
+	}
+	extTotal := int(binary.BigEndian.Uint16(payload[off : off+2]))
+	off += 2
+	end := off + extTotal
+	if end > len(payload) {
+		t.Fatalf("extensions exceed ClientHello (%d > %d)", end, len(payload))
+	}
+
+	var (
+		extIDs []uint16
+		groups []uint16
+		hasALPS bool
+		hasMLKEM bool
+	)
+	for off+4 <= end {
+		extType := binary.BigEndian.Uint16(payload[off : off+2])
+		extLen := int(binary.BigEndian.Uint16(payload[off+2 : off+4]))
+		off += 4
+		if off+extLen > end {
+			t.Fatalf("extension 0x%04x truncated", extType)
+		}
+		extData := payload[off : off+extLen]
+		off += extLen
+		if !client.IsGREASE(extType) {
+			extIDs = append(extIDs, extType)
+		}
+		if extType == 17613 {
+			hasALPS = true
+		}
+		if extType == 0x000a && len(extData) >= 2 {
+			listLen := int(binary.BigEndian.Uint16(extData[0:2]))
+			for i := 2; i+2 <= len(extData) && i < 2+listLen; i += 2 {
+				g := binary.BigEndian.Uint16(extData[i : i+2])
+				if !client.IsGREASE(g) {
+					groups = append(groups, g)
+				}
+				if g == client.GroupX25519MLKEM768 {
+					hasMLKEM = true
+				}
+			}
+		}
+	}
+	t.Logf("ClientHello non-GREASE extensions=%v supported_groups=%#x", extIDs, groups)
+	if !hasMLKEM {
+		t.Errorf("ClientHello supported_groups missing GroupX25519MLKEM768 (0x%04x): got %#x",
+			client.GroupX25519MLKEM768, groups)
+	}
+	if !hasALPS {
+		t.Errorf("ClientHello extensions missing ALPS 17613: got %v", extIDs)
+	}
+}
+
+func TestClient_ChromeNetVersion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	cl, err := client.OpenWith(ctx, client.DefaultOptions())
+	if err != nil {
+		t.Fatalf("OpenWith: %v", err)
+	}
+	defer cl.Close()
+	ver, err := cl.ChromeNetVersion()
+	if err != nil {
+		t.Fatalf("ChromeNetVersion: %v", err)
+	}
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`).MatchString(ver) {
+		t.Fatalf("ChromeNetVersion() = %q; want N.N.N.N", ver)
+	}
+	if os.Getenv("HQQ_CHROME_NET_SERVER") == "" && ver != client.ChromeVersion() {
+		t.Errorf("ChromeNetVersion() = %q; want embedded %q", ver, client.ChromeVersion())
+	}
+}
+
+func TestTransport_HeaderOrderCancelRace(t *testing.T) {
+	baseURL, _ := startRawH2Server(t)
+	tr := newTransport(t, client.Options{InsecureSkipVerify: true, DisableQUIC: true})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			ctx = client.WithHeaderOrder(ctx, "accept-encoding", "referer", "user-agent", "cookie")
+			req := newRequest(t, ctx, http.MethodGet, fmt.Sprintf("%s/cancel/%d", baseURL, n), nil)
+			req.Header.Set("Referer", "https://ref.example/cancel")
+			req.Header.Set("Cookie", "k=v")
+			go func() {
+				time.Sleep(time.Duration(n%5) * time.Millisecond)
+				cancel()
+			}()
+			resp, err := tr.RoundTrip(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Verify the worker stays completely healthy after cancellation bursts.
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	resp, body := roundTrip(t, tr, newRequest(t, ctx, http.MethodGet, baseURL+"/after-cancel", nil))
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("post-cancel request got %d %q; want 200 ok", resp.StatusCode, body)
 	}
 }

@@ -36,7 +36,7 @@ sha256_of() {
 }
 
 # The HQQ C runtime of the gosuda.org/hqq version in go.mod (verified by go.sum).
-hqq_dir=$(cd "$root" && GOWORK=off GOFLAGS=-mod=mod go mod download -json gosuda.org/hqq |
+hqq_dir=$(cd "$root" && unset GOCACHEPROG && GOWORK=off GOFLAGS=-mod=mod go mod download -json gosuda.org/hqq |
 	python3 -c 'import json,sys; print(json.load(sys.stdin)["Dir"])')
 rm -rf "$work/hqq"
 mkdir -p "$work/hqq"

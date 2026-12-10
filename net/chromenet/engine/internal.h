@@ -11,10 +11,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <compare>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "base/containers/flat_map.h"
 #include "base/functional/callback.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/ref_counted_delete_on_sequence.h"
@@ -22,6 +24,7 @@
 #include "base/synchronization/condition_variable.h"
 #include "base/synchronization/lock.h"
 #include "base/task/single_thread_task_runner.h"
+#include "net/base/request_priority.h"
 #include "net/http/http_request_headers.h"
 #include "net/url_request/url_request.h"
 #include "url/gurl.h"
@@ -29,6 +32,7 @@
 
 namespace net {
 class IOBuffer;
+class NetworkDelegate;
 class URLRequestContext;
 }  // namespace net
 
@@ -38,13 +42,14 @@ namespace chromenet {
 scoped_refptr<base::SingleThreadTaskRunner> NetRunner();
 
 struct EngineConfig {
-  std::string user_agent;
-  std::string accept_language;
-  std::string proxy;  // net::ProxyConfig::ProxyRules syntax; empty = direct
+  std::string user_agent;       // normalized by ParseEngineConfig (non-empty)
+  std::string accept_language;  // normalized by ParseEngineConfig (non-empty)
+  std::string proxy;            // net::ProxyConfig::ProxyRules syntax; empty = direct
   bool quic = true;
   bool http2 = true;
   bool force_quic = false;
   bool insecure_skip_verify = false;
+  auto operator<=>(const EngineConfig&) const = default;
 };
 
 // Parses "key=value" lines. Returns false on an unknown key or a malformed value.
@@ -134,14 +139,23 @@ struct RequestParams {
   std::string method;
   GURL url;
   net::HttpRequestHeaders headers;
+  std::string referer;
+  base::flat_map<std::string, size_t> custom_order;  // lowercase name -> rank (empty = Chrome default)
+  net::RequestPriority priority = net::DEFAULT_PRIORITY;
   int64_t body_len = 0;  // -1: chunked, 0: none, > 0: exact length
   bool can_rewind = false;
   bool body_complete = false;
   std::string initial_body;
 };
 
-// Parses "METHOD URL\nName: value\n..." into `out`. Returns false on malformed input.
-bool ParseRequestHead(const char* data, size_t len, RequestParams* out);
+// Parses "METHOD URL\n[order\n]Name: value\n..." into `out`. When CHROME_REQ_HEADER_ORDER is set
+// in `flags`, line 2 holds a comma-separated list of custom header names. Returns false on
+// malformed input.
+bool ParseRequestHead(const char* data, size_t len, uint32_t flags, RequestParams* out);
+
+// Returns a NetworkDelegate that orders HTTP request headers in deterministic Chrome order (or a
+// caller-specified custom order attached to the URLRequest).
+std::unique_ptr<net::NetworkDelegate> CreateHeaderOrderNetworkDelegate();
 
 class PipeUpload;
 
@@ -213,7 +227,7 @@ void RunOnNetworkThread(base::OnceClosure task);
 
 // One engine handle: the shared URLRequestContext of its options.
 struct chrome_engine {
-  std::string key;
+  chromenet::EngineConfig key;
   scoped_refptr<chromenet::SharedContext> shared;
 };
 

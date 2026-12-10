@@ -47,6 +47,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          unset GOCACHEPROG
           cache_program=$(go env GOCACHEPROG)
           test -z "$cache_program"
 
@@ -64,6 +65,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          unset GOCACHEPROG
           git fetch origin --tags
           chromium=$(sed -n 's/^version=//p' third_party/chromium/VERSION)
           if [ -n "$INPUT_TAG" ]; then

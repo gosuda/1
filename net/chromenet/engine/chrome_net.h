@@ -16,6 +16,9 @@ extern "C" {
 
 #define CHROME_REQ_CAN_REWIND 1u
 #define CHROME_REQ_BODY_COMPLETE 2u
+#define CHROME_REQ_HEADER_ORDER 4u
+#define CHROME_REQ_PRIORITY_SHIFT 3u
+#define CHROME_REQ_PRIORITY_MASK 56u
 
 #define CHROME_WRITE_EOF 1u
 #define CHROME_WRITE_ABORT 2u
@@ -39,6 +42,7 @@ size_t chrome_request_read(chrome_request_t *r, void *buf, size_t buf_cap, bool 
 void chrome_request_cancel(chrome_request_t *r);
 int32_t chrome_request_destroy(chrome_request_t *r);
 const char *chrome_net_error_name(int32_t error);
+const char *chrome_net_version(void);
 
 /* WebSocket */
 chrome_ws_t *chrome_ws_start(chrome_engine_t *e, const void *head, size_t head_len);

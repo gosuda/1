@@ -19,6 +19,9 @@ const CHROME_NET_MAX_REASON: u32 = 1024;
 // Flags for chrome_request_start.
 const CHROME_REQ_CAN_REWIND: u32 = 1;
 const CHROME_REQ_BODY_COMPLETE: u32 = 2;
+const CHROME_REQ_HEADER_ORDER: u32 = 4;
+const CHROME_REQ_PRIORITY_SHIFT: u32 = 3;
+const CHROME_REQ_PRIORITY_MASK: u32 = 56;
 
 // Flags for chrome_request_write.
 const CHROME_WRITE_EOF: u32 = 1;
@@ -34,7 +37,7 @@ handle Engine destroy chrome_engine_destroy;
 @cancel(chrome_request_cancel)
 handle Request owned_by Engine destroy chrome_request_destroy;
 
-// opts holds "key=value" lines: user_agent, accept_language, proxy, quic, http2,
+// opts holds "key=value" lines: user_agent, platform, accept_language, proxy, quic, http2,
 // force_quic, insecure_skip_verify.
 @error(null)
 fn chrome_engine_create(opts: bytes<=CHROME_NET_MAX_OPTS, opts_len: size @len_of(opts)) -> Engine;
@@ -42,12 +45,15 @@ fn chrome_engine_create(opts: bytes<=CHROME_NET_MAX_OPTS, opts_len: size @len_of
 @error(status, ok(CHROME_NET_OK))
 fn chrome_engine_destroy(e: Engine) -> i32;
 
-// head is "METHOD URL\n" followed by "Name: value\n" header lines. body_len is -1 for a chunked
-// body, 0 for no body, or the exact body length. When CHROME_REQ_BODY_COMPLETE is set in flags,
-// init_body holds the entire request body and no chrome_request_write calls follow. Otherwise, when
-// body_len != 0, out id identifies the request for chrome_request_write calls (which may run
-// concurrently on another session). CHROME_REQ_CAN_REWIND tells the engine that the caller can
-// replay the body from byte 0 if chrome_request_write returns CHROME_NET_REWIND.
+// head is "METHOD URL\n" followed by optional "h1,h2,...\n" (when CHROME_REQ_HEADER_ORDER is set
+// in flags, listing custom wire header order) and "Name: value\n" header lines. body_len is -1 for
+// a chunked body, 0 for no body, or the exact body length. When CHROME_REQ_BODY_COMPLETE is set in
+// flags, init_body holds the entire request body and no chrome_request_write calls follow.
+// Otherwise, when body_len != 0, out id identifies the request for chrome_request_write calls
+// (which may run concurrently on another session). CHROME_REQ_CAN_REWIND tells the engine that the
+// caller can replay the body from byte 0 if chrome_request_write returns CHROME_NET_REWIND. Bits
+// 3..5 of flags (CHROME_REQ_PRIORITY_MASK >> CHROME_REQ_PRIORITY_SHIFT) encode Chromium's
+// net::RequestPriority (0=default, 1=THROTTLED, 2=IDLE, 3=LOWEST, 4=LOW, 5=MEDIUM, 6=HIGHEST).
 @error(null)
 fn chrome_request_start(e: Engine, head: bytes<=CHROME_NET_MAX_HEAD, head_len: size @len_of(head),
                         body_len: i64, flags: u32,
@@ -165,3 +171,6 @@ fn chrome_wt_max_datagram(id: u64) -> i64;
 
 // Closes the session with an application error code and reason.
 fn chrome_wt_close(id: u64, code: u32, reason: str<=CHROME_NET_MAX_REASON) -> i32;
+
+// Returns the full Chromium version compiled into the engine, such as "157.0.8103.78".
+fn chrome_net_version() -> str<=64;

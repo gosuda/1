@@ -20,6 +20,50 @@ sha256_of() {
 	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
 
+major=${chromium%%.*}
+case "$major" in
+'' | 0* | *[!0-9]*)
+	echo "pin-embedded: invalid chromium version $chromium" >&2
+	exit 1
+	;;
+esac
+
+grease_char() {
+	case $1 in
+	0) printf ' ' ;;
+	1) printf '(' ;;
+	2) printf ':' ;;
+	3) printf '-' ;;
+	4) printf '.' ;;
+	5) printf '/' ;;
+	6) printf ')' ;;
+	7) printf ';' ;;
+	8) printf '=' ;;
+	9) printf '?' ;;
+	10) printf '_' ;;
+	esac
+}
+
+c1=$(grease_char $((major % 11)))
+c2=$(grease_char $(((major + 1) % 11)))
+case $((major % 3)) in
+0) grease_ver=8 ;;
+1) grease_ver=99 ;;
+2) grease_ver=24 ;;
+esac
+
+b0="\"Not${c1}A${c2}Brand\";v=\"$grease_ver\""
+b1="\"Chromium\";v=\"$major\""
+b2="\"Google Chrome\";v=\"$major\""
+case $((major % 6)) in
+0) sec_ch_ua="$b0, $b1, $b2" ;;
+1) sec_ch_ua="$b0, $b2, $b1" ;;
+2) sec_ch_ua="$b1, $b0, $b2" ;;
+3) sec_ch_ua="$b2, $b0, $b1" ;;
+4) sec_ch_ua="$b1, $b2, $b0" ;;
+5) sec_ch_ua="$b2, $b1, $b0" ;;
+esac
+
 entries=
 for plat in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64 windows_amd64 windows_arm64; do
 	ext=
@@ -46,6 +90,11 @@ const (
 	Version = "$release"
 	// ChromiumVersion is the Chromium release whose network stack they contain.
 	ChromiumVersion = "$chromium"
+	// ChromiumMajor is the Chromium major version string (e.g. "157").
+	ChromiumMajor = "$major"
+	// ChromiumSecChUa is the Sec-CH-UA header value (including Chromium's deterministic GREASE
+	// brand and permutation) for ChromiumMajor.
+	ChromiumSecChUa = \`$sec_ch_ua\`
 )
 
 // ReleaseHashes maps "<GOOS>/<GOARCH>" to the SHA-256 digest of the embedded
@@ -67,4 +116,5 @@ func mustHash(s string) secureexec.Hash {
 	return h
 }
 EOF
+unset GOCACHEPROG
 gofmt -w "$emb/hashes.go"
