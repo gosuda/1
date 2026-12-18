@@ -1,0 +1,782 @@
+name: Release
+
+# Pushing a v* tag builds reproducible static ivnpd binaries (with embedded
+# WebUI) for Linux, macOS, and Windows plus linux/{amd64,arm64} ivnp-reseed
+# binaries on GitHub-hosted runners, verifies clean-room byte-for-byte
+# reproducibility per target, packages multi-arch Distroless OCI images to
+# GHCR (ghcr.io/gosuda/ivnpd and ghcr.io/gosuda/ivnp-reseed), generates and
+# verifies SLSA v1.0 Build Level 2 provenance for both archives and OCI
+# digests, and publishes a GitHub Release with curated release notes
+# (docs/releases/<tag>.md or CHANGELOG.md) and direct attestation links. A
+# hyphenated tag (such as v0.9.0-rc.1) publishes a pre-release without moving
+# floating latest/major/minor container tags. Pull requests touching the
+# release pipeline and manual runs execute every build and smoke-test step
+# except registry and release publication.
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/repro-build.sh
+      - scripts/extract-release-notes.sh
+      - cmd/ivnpd/Dockerfile
+      - cmd/ivnp-reseed/Dockerfile
+      - CHANGELOG.md
+      - docs/releases/**
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  pre-release-dst-fuzz:
+    name: Pre-release DST, Fuzz & OS-socket race stress
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Generate durable-sync overlay
+        run: go run ./tools/dstoverlay -write "$RUNNER_TEMP/dst_overlay.json" -dir "$RUNNER_TEMP/dst_overlay_src"
+
+      - name: Run 50-seed DST sweep
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          DST_LOG: '1'
+          GOMAXPROCS: '1'
+          GODEBUG: 'asyncpreemptoff=1,cryptocustomrand=1'
+          GOGC: 'off'
+        run: |
+          set -euo pipefail
+          for seed in $(seq 1 50); do
+            echo "::group::Pre-release DST seed $seed"
+            DST_SEED="$seed" go test -count=1 -tags dst -overlay="$RUNNER_TEMP/dst_overlay.json" -run 'TestSim|TestDeterministic' .
+            echo "::endgroup::"
+          done
+
+      - name: Run all 10 fuzz targets in parallel (30s each)
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir=$(mktemp -d "${RUNNER_TEMP}/fuzz-logs.XXXXXX")
+          trap 'rm -rf -- "$log_dir"' EXIT
+          targets=(
+            "./foundation/internal/identity:FuzzParseIdentity"
+            "./foundation/internal/i2np:FuzzParseI2NP"
+            "./foundation/internal/netdb:FuzzParseNetDB"
+            "./state/internal/configuration:FuzzParseConfiguration"
+            "./controlplane/internal/nat/upnp:FuzzParseSSDPResponse"
+            "./controlplane/internal/tunnel:FuzzParseBuildRequest"
+            "./dataplane/internal/transport/ssu2:FuzzParseSSU2Blocks"
+            "./dataplane/internal/streaming:FuzzParseStreamingPacket"
+            "./dataplane/internal/garlic:FuzzParseGarlic"
+            "./dataplane/internal/datagram:FuzzParseDatagram"
+          )
+          pids=()
+          for entry in "${targets[@]}"; do
+            pkg=${entry%%:*}
+            fn=${entry#*:}
+            (
+              go test -run '^$' -fuzz="^${fn}$" -fuzztime=30s "$pkg"
+            ) >"${log_dir}/${fn}.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            pkg=${targets[$i]%%:*}
+            fn=${targets[$i]#*:}
+            if ! wait "${pids[$i]}"; then
+              printf '::error::Fuzz target failed: %s %s\n' "$pkg" "$fn"
+              cat -- "${log_dir}/${fn}.log"
+              failed=1
+            else
+              printf 'PASS %s %s\n' "$pkg" "$fn"
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Run OS-socket race stress (-count=5)
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=5 ./dataplane/internal/router ./client/internal/sam ./client/internal/frontend
+          go test -race -count=5 -run '^TestV010' .
+
+      - name: Collect non-blocking benchmark baseline summary
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf '### Pre-Release Benchmark Baseline\n\n```text\n'
+            go test -run '^$' -bench 'Benchmark(X25519|Elligator2|PreparedRoute|PreparedSender|LookupResponder)' -benchmem -count=3 ./cryptography ./dataplane/internal/router ./controlplane/internal/netdb
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run PR dry-run DST (2 seeds) and fuzz smoke (2 targets, 2s)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for seed in 1 42; do
+            echo "::group::PR dry-run DST seed $seed"
+            DST_LOG=1 GOMAXPROCS=1 GODEBUG=asyncpreemptoff=1,cryptocustomrand=1 GOGC=off DST_SEED="$seed" \
+              go test -count=1 -tags dst -overlay="$RUNNER_TEMP/dst_overlay.json" -run 'TestSim|TestDeterministic' .
+            echo "::endgroup::"
+          done
+          log_dir=$(mktemp -d "${RUNNER_TEMP}/fuzz-smoke.XXXXXX")
+          trap 'rm -rf -- "$log_dir"' EXIT
+          smoke_targets=(
+            "./foundation/internal/i2np:FuzzParseI2NP"
+            "./dataplane/internal/transport/ssu2:FuzzParseSSU2Blocks"
+          )
+          pids=()
+          for entry in "${smoke_targets[@]}"; do
+            pkg=${entry%%:*}
+            fn=${entry#*:}
+            (
+              go test -run '^$' -fuzz="^${fn}$" -fuzztime=2s "$pkg"
+            ) >"${log_dir}/${fn}.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            pkg=${smoke_targets[$i]%%:*}
+            fn=${smoke_targets[$i]#*:}
+            if ! wait "${pids[$i]}"; then
+              printf '::error::Dry-run fuzz smoke failed: %s %s\n' "$pkg" "$fn"
+              cat -- "${log_dir}/${fn}.log"
+              failed=1
+            else
+              printf 'PASS %s %s\n' "$pkg" "$fn"
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+  pre-release-macos:
+    name: Pre-release macOS / arm64
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: depot-macos-latest
+    timeout-minutes: 15
+    env:
+      GOARCH: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build packages natively on darwin/arm64
+        run: go build ./...
+
+      - name: Run Unix state and portable transport tests with race detector
+        run: go test -race -count=1 ./state/internal/filesystem_store ./state/internal/secure_store ./state/internal/configuration ./dataplane/internal/transport/ssu2
+
+  pre-release-live-smoke:
+    name: Pre-release Live I2P smoke
+    if: github.ref_type == 'tag'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run pinned-router SSU2 interop (1-retry isolation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_ssu2_interop() {
+            IVNP_STABLE_ROUTERINFO_ACQUIRE=1 \
+            IVNP_STABLE_ROUTER_INFO_OUTPUT="$RUNNER_TEMP/stable-router.info" \
+              go test -tags integration ./controlplane/internal/runtime \
+                -run '^TestAcquireStableRouterInfo$' -count=1 -timeout=3m -v
+            IVNP_STABLE_SSU2_INTEGRATION=1 \
+            IVNP_STABLE_SSU2_ROUTER_INFO="$RUNNER_TEMP/stable-router.info" \
+              go test -tags integration ./dataplane/internal/router \
+                -run '^TestStableRouterSSU2Interop$' -count=1 -timeout=90s -v
+          }
+          if ! run_ssu2_interop; then
+            printf 'Pinned-router SSU2 interop failed on attempt 1; retrying once.\n' >&2
+            run_ssu2_interop
+          fi
+
+      - name: Run in-memory daemon public eepsite fetch (1-retry isolation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_eepsite_smoke() {
+            IVNP_LIVE_MEMORY_EEPSITE=1 \
+              go test -tags integration -v -count=1 -timeout=10m \
+                -run '^TestInMemoryDaemonFetchesPublicEepsite$' ./tests/integration
+          }
+          if ! run_eepsite_smoke; then
+            printf 'Public eepsite smoke failed on attempt 1; retrying once.\n' >&2
+            run_eepsite_smoke
+          fi
+
+  build:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: [pre-release-dst-fuzz, pre-release-macos, pre-release-live-smoke]
+    if: ${{ !cancelled() && needs.pre-release-dst-fuzz.result == 'success' && (needs.pre-release-macos.result == 'success' || needs.pre-release-macos.result == 'skipped') && (needs.pre-release-live-smoke.result == 'success' || needs.pre-release-live-smoke.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, want_arch: "GOAMD64=v2", container: true }
+          - { goos: linux, goarch: arm64, want_arch: "GOARM64=v8.0", container: true }
+          - { goos: darwin, goarch: amd64, want_arch: "GOAMD64=v1", container: false }
+          - { goos: darwin, goarch: arm64, want_arch: "GOARM64=v8.4", container: false }
+          - { goos: windows, goarch: amd64, want_arch: "GOAMD64=v2", container: false }
+          - { goos: windows, goarch: arm64, want_arch: "GOARM64=v8.1", container: false }
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      WANT_ARCH: ${{ matrix.want_arch }}
+      BUILD_CONTAINER: ${{ matrix.container }}
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binaries and verify clean-room reproducibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${GOOS}-${GOARCH}"
+          tag_label="dryrun"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag_label="${GITHUB_REF_NAME}"
+          fi
+          name="ivnpd-${tag_label}-${target}"
+          exe="ivnpd"
+          if [ "$GOOS" = "windows" ]; then
+            exe="ivnpd.exe"
+          fi
+
+          # Build both A and clean-room B into RUNNER_TEMP so the git checkout
+          # stays strictly clean for Go -buildvcs=true module version stamping.
+          head_sha=$(git rev-parse HEAD)
+          build_a_bin="${RUNNER_TEMP}/build-a-${target}-${exe}"
+          clean_dir="${RUNNER_TEMP}/ivnp-clean-repro-${target}"
+          clean_cache="${RUNNER_TEMP}/ivnp-clean-gocache-${target}"
+          clean_bin="${RUNNER_TEMP}/clean-${target}-${exe}"
+          reseed_a_bin="${RUNNER_TEMP}/build-a-${target}-ivnp-reseed"
+          reseed_clean_bin="${RUNNER_TEMP}/clean-${target}-ivnp-reseed"
+          cleanup() {
+            rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin" "$reseed_a_bin" "$reseed_clean_bin"
+          }
+          trap cleanup EXIT
+          rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin" "$reseed_a_bin" "$reseed_clean_bin"
+
+          ./scripts/repro-build.sh "$build_a_bin" ./cmd/ivnpd
+
+          git clone --local --no-hardlinks --no-checkout --quiet . "$clean_dir"
+          git -C "$clean_dir" fetch --tags --quiet "$PWD"
+          git -C "$clean_dir" checkout --detach --quiet "$head_sha"
+          GOCACHE="$clean_cache" "$clean_dir/scripts/repro-build.sh" "$clean_bin" ./cmd/ivnpd
+
+          sha_a=$(sha256sum -- "$build_a_bin" | awk '{ print $1 }')
+          sha_b=$(sha256sum -- "$clean_bin" | awk '{ print $1 }')
+          echo "ivnpd Build A SHA-256: $sha_a"
+          echo "ivnpd Clean B SHA-256: $sha_b"
+          if [ "$sha_a" != "$sha_b" ]; then
+            echo "clean-room reproducibility mismatch for ivnpd ${target}: ${sha_a} != ${sha_b}" >&2
+            go version -m "$build_a_bin" >&2 || true
+            go version -m "$clean_bin" >&2 || true
+            exit 1
+          fi
+
+          if [ "$BUILD_CONTAINER" = "true" ]; then
+            # Build ivnp-reseed while the git working tree is still completely
+            # clean (before creating dist/ or container-*/), so -buildvcs=true
+            # stamps the exact release tag identically in Build A and Clean B.
+            ./scripts/repro-build.sh "$reseed_a_bin" ./cmd/ivnp-reseed
+            GOCACHE="$clean_cache" "$clean_dir/scripts/repro-build.sh" "$reseed_clean_bin" ./cmd/ivnp-reseed
+            rsha_a=$(sha256sum -- "$reseed_a_bin" | awk '{ print $1 }')
+            rsha_b=$(sha256sum -- "$reseed_clean_bin" | awk '{ print $1 }')
+            echo "ivnp-reseed Build A SHA-256: $rsha_a"
+            echo "ivnp-reseed Clean B SHA-256: $rsha_b"
+            if [ "$rsha_a" != "$rsha_b" ]; then
+              echo "clean-room reproducibility mismatch for ivnp-reseed ${target}: ${rsha_a} != ${rsha_b}" >&2
+              go version -m "$reseed_a_bin" >&2 || true
+              go version -m "$reseed_clean_bin" >&2 || true
+              exit 1
+            fi
+          fi
+
+          mkdir -p "dist/${name}"
+          cp -- "$build_a_bin" "dist/${name}/${exe}"
+
+          mod_version=$(go version -m "dist/${name}/${exe}" | awk '$1 == "mod" { print $3 }')
+          arch_setting=$(go version -m "dist/${name}/${exe}" | awk '$1 == "build" && $2 ~ /^GO(AMD64|ARM64)=/ { print $2 }')
+          echo "module version: $mod_version"
+          echo "arch setting:   $arch_setting"
+          if [ "$arch_setting" != "$WANT_ARCH" ]; then
+            echo "arch setting ${arch_setting} differs from expected ${WANT_ARCH}" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$mod_version" != "$GITHUB_REF_NAME" ]; then
+            echo "module version ${mod_version} differs from tag ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+
+          if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "${GOOS}/${GOARCH}" ]; then
+            ver_out=$("dist/${name}/${exe}" -version)
+            echo "ivnpd -version: $ver_out"
+            if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$ver_out" != "$GITHUB_REF_NAME" ]; then
+              echo "ivnpd -version (${ver_out}) differs from tag ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+            "dist/${name}/${exe}" -memory -test-config
+          fi
+
+          if [ "$BUILD_CONTAINER" = "true" ]; then
+            mkdir -p "container-ivnpd/${GOOS}/${GOARCH}" "container-reseed/${GOOS}/${GOARCH}"
+            cp -- "$build_a_bin" "container-ivnpd/${GOOS}/${GOARCH}/ivnpd"
+            chmod 0755 "container-ivnpd/${GOOS}/${GOARCH}/ivnpd"
+            cp -- "$reseed_a_bin" "container-reseed/${GOOS}/${GOARCH}/ivnp-reseed"
+            chmod 0755 "container-reseed/${GOOS}/${GOARCH}/ivnp-reseed"
+            if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "${GOOS}/${GOARCH}" ]; then
+              reseed_ver=$("container-reseed/${GOOS}/${GOARCH}/ivnp-reseed" -version)
+              echo "ivnp-reseed -version: $reseed_ver"
+              if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$reseed_ver" != "ivnp-reseed ${GITHUB_REF_NAME}" ]; then
+                echo "ivnp-reseed -version (${reseed_ver}) differs from tag ${GITHUB_REF_NAME}" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          cp -- LICENSE README.md "dist/${name}/"
+          source_date_epoch=$(git log -1 --format=%ct)
+          chmod 0755 "dist/${name}/${exe}"
+          chmod 0644 "dist/${name}/LICENSE" "dist/${name}/README.md"
+          find "dist/${name}" -exec touch -h -d "@${source_date_epoch}" -- {} +
+
+          cd dist
+          if [ "$GOOS" = "windows" ]; then
+            find "$name" -print | LC_ALL=C sort | zip -X -q -@ "${name}.zip"
+          else
+            tar --sort=name --mtime="@${source_date_epoch}" --owner=0 --group=0 --numeric-owner \
+              -cf - "$name" | gzip -n -9 > "${name}.tar.gz"
+          fi
+          rm -rf -- "$name"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ivnpd-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload container binaries (ivnpd)
+        if: matrix.container
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-ivnpd-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: container-ivnpd
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload container binaries (ivnp-reseed)
+        if: matrix.container
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-reseed-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: container-reseed
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-containers:
+    name: Build & attest SLSA v1.0 L2 GHCR images
+    needs: [build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    outputs:
+      ivnpd_image: ${{ steps.ctx.outputs.ivnpd_image }}
+      ivnpd_digest: ${{ steps.push-ivnpd.outputs.digest }}
+      ivnpd_attestation_url: ${{ steps.attest-ivnpd.outputs.attestation-url }}
+      reseed_image: ${{ steps.ctx.outputs.reseed_image }}
+      reseed_digest: ${{ steps.push-reseed.outputs.digest }}
+      reseed_attestation_url: ${{ steps.attest-reseed.outputs.attestation-url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download container binaries (ivnpd)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: container-ivnpd-*
+          path: stage-ivnpd
+          merge-multiple: true
+
+      - name: Download container binaries (ivnp-reseed)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: container-reseed-*
+          path: stage-reseed
+          merge-multiple: true
+
+      - name: Prepare deterministic container contexts
+        id: ctx
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner_lc=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          epoch=$(git log -1 --format=%ct)
+          mkdir -p stage-ivnpd/data stage-reseed/data
+          chmod 0755 stage-ivnpd/linux/amd64/ivnpd stage-ivnpd/linux/arm64/ivnpd
+          chmod 0755 stage-reseed/linux/amd64/ivnp-reseed stage-reseed/linux/arm64/ivnp-reseed
+          find stage-ivnpd stage-reseed -exec touch -h -d "@${epoch}" -- {} +
+          {
+            printf 'owner_lc=%s\n' "$owner_lc"
+            printf 'source_date_epoch=%s\n' "$epoch"
+            printf 'ivnpd_image=ghcr.io/%s/ivnpd\n' "$owner_lc"
+            printf 'reseed_image=ghcr.io/%s/ivnp-reseed\n' "$owner_lc"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute release metadata (ivnpd)
+        id: meta-ivnpd
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.ctx.outputs.ivnpd_image }}
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.title=ivnpd
+            org.opencontainers.image.description=IVNP standalone I2P/IVNP overlay router daemon (Distroless static)
+            org.opencontainers.image.licenses=MIT
+
+      - name: Compute release metadata (ivnp-reseed)
+        id: meta-reseed
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.ctx.outputs.reseed_image }}
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.title=ivnp-reseed
+            org.opencontainers.image.description=IVNP autonomous dual-homed I2P/IVNP floodfill crawler and SU3 reseed server (Distroless static)
+            org.opencontainers.image.licenses=MIT
+
+      - name: Dry-run build and smoke test (ivnpd)
+        if: github.ref_type != 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-ivnpd
+          file: cmd/ivnpd/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ivnpd:dryrun
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Dry-run build and smoke test (ivnp-reseed)
+        if: github.ref_type != 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-reseed
+          file: cmd/ivnp-reseed/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ivnp-reseed:dryrun
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Verify dry-run container images
+        if: github.ref_type != 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm ivnpd:dryrun -version
+          docker run --rm ivnpd:dryrun -memory -test-config
+          docker run --rm ivnp-reseed:dryrun -version
+
+      - name: Build and push multi-arch GHCR image (ivnpd)
+        id: push-ivnpd
+        if: github.ref_type == 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-ivnpd
+          file: cmd/ivnpd/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta-ivnpd.outputs.tags }}
+          labels: ${{ steps.meta-ivnpd.outputs.labels }}
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Build and push multi-arch GHCR image (ivnp-reseed)
+        id: push-reseed
+        if: github.ref_type == 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-reseed
+          file: cmd/ivnp-reseed/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta-reseed.outputs.tags }}
+          labels: ${{ steps.meta-reseed.outputs.labels }}
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Attest SLSA v1.0 L2 provenance (ivnpd)
+        id: attest-ivnpd
+        if: github.ref_type == 'tag' && github.event.repository.private != true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ctx.outputs.ivnpd_image }}
+          subject-digest: ${{ steps.push-ivnpd.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SLSA v1.0 L2 provenance (ivnp-reseed)
+        id: attest-reseed
+        if: github.ref_type == 'tag' && github.event.repository.private != true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ctx.outputs.reseed_image }}
+          subject-digest: ${{ steps.push-reseed.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify GHCR OCI SLSA v1.0 L2 attestations
+        if: github.ref_type == 'tag' && steps.attest-ivnpd.outcome == 'success' && steps.attest-reseed.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IVNPD_REF: oci://${{ steps.ctx.outputs.ivnpd_image }}@${{ steps.push-ivnpd.outputs.digest }}
+          RESEED_REF: oci://${{ steps.ctx.outputs.reseed_image }}@${{ steps.push-reseed.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for ref in "$IVNPD_REF" "$RESEED_REF"; do
+            gh attestation verify "$ref" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+
+  publish:
+    name: Attest SLSA v1.0 L2 and publish
+    needs: [build, publish-containers]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.publish-containers.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ivnpd-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum -- ivnpd-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest SLSA v1.0 Build Level 2 provenance
+        id: attest
+        if: github.event.repository.private != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/ivnpd-*
+            dist/SHA256SUMS
+
+      - name: Verify SLSA provenance and export Sigstore bundle
+        if: steps.attest.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          name="ivnpd-dryrun"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            name="ivnpd-${GITHUB_REF_NAME}"
+          fi
+          for subject in dist/ivnpd-* dist/SHA256SUMS; do
+            gh attestation verify "$subject" \
+              --bundle "$BUNDLE" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+          cp -- "$BUNDLE" "dist/${name}.sigstore.json"
+
+      - name: Prepare release notes and append SLSA provenance links
+        shell: bash
+        env:
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+          IVNPD_IMAGE: ${{ needs.publish-containers.outputs.ivnpd_image }}
+          IVNPD_DIGEST: ${{ needs.publish-containers.outputs.ivnpd_digest }}
+          IVNPD_ATTEST_URL: ${{ needs.publish-containers.outputs.ivnpd_attestation_url }}
+          RESEED_IMAGE: ${{ needs.publish-containers.outputs.reseed_image }}
+          RESEED_DIGEST: ${{ needs.publish-containers.outputs.reseed_digest }}
+          RESEED_ATTEST_URL: ${{ needs.publish-containers.outputs.reseed_attestation_url }}
+          REPO_FULL: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag_label="dryrun"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag_label="${GITHUB_REF_NAME}"
+          fi
+          ./scripts/extract-release-notes.sh "$tag_label" "$REPO_FULL" "$COMMIT_SHA" notes.md
+          {
+            if [ -n "${IVNPD_DIGEST}" ] && [ -n "${RESEED_DIGEST}" ]; then
+              printf '\n## Container images (GHCR, multi-arch `linux/amd64` + `linux/arm64`)\n\n'
+              printf '| Image | Pinned digest | SLSA v1.0 L2 attestation |\n'
+              printf '| :--- | :--- | :--- |\n'
+              printf '| `%s:%s` | `%s` | %s |\n' "${IVNPD_IMAGE}" "${tag_label}" "${IVNPD_DIGEST}" "${IVNPD_ATTEST_URL:-n/a}"
+              printf '| `%s:%s` | `%s` | %s |\n\n' "${RESEED_IMAGE}" "${tag_label}" "${RESEED_DIGEST}" "${RESEED_ATTEST_URL:-n/a}"
+              printf 'Verify GHCR OCI image provenance before deploying:\n\n'
+              printf '```bash\n'
+              printf 'gh attestation verify oci://%s@%s \\\n' "${IVNPD_IMAGE}" "${IVNPD_DIGEST}"
+              printf '  --repo %s \\\n' "${REPO_FULL}"
+              printf '  --signer-workflow %s/.github/workflows/release.yml \\\n' "${REPO_FULL}"
+              printf '  --source-ref refs/tags/%s \\\n' "${tag_label}"
+              printf '  --deny-self-hosted-runners\n'
+              printf '```\n'
+            fi
+            printf '\n## Build provenance attestation\n\n'
+            printf 'GitHub Actions generated SLSA v1.0 Build Level 2 provenance for every release archive, `SHA256SUMS`, and GHCR OCI container image on GitHub-hosted runners.\n\n'
+            if [ -n "${ATTESTATION_URL}" ]; then
+              printf -- '- **Release archive attestation record**: %s\n' "${ATTESTATION_URL}"
+            fi
+            printf -- '- **All repository attestations**: https://github.com/%s/attestations\n' "${REPO_FULL}"
+            printf -- '- **Offline Sigstore bundle**: `ivnpd-%s.sigstore.json`\n\n' "${tag_label}"
+            printf 'Verify release archives online against GitHub attestations or offline with the attached Sigstore bundle:\n\n'
+            printf '```bash\n'
+            printf 'gh attestation verify ivnpd-%s-linux-amd64.tar.gz \\\n' "${tag_label}"
+            printf '  --bundle ivnpd-%s.sigstore.json \\\n' "${tag_label}"
+            printf '  --repo %s \\\n' "${REPO_FULL}"
+            printf '  --signer-workflow %s/.github/workflows/release.yml \\\n' "${REPO_FULL}"
+            printf '  --source-ref refs/tags/%s \\\n' "${tag_label}"
+            printf '  --deny-self-hosted-runners\n'
+            printf '```\n'
+          } >> notes.md
+          cat notes.md
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$GITHUB_REF_NAME" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --title "IVNP ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            "${flags[@]}" \
+            dist/*
