@@ -346,6 +346,40 @@ def unzip(path, dest):
                 os.chmod(out, mode)
 
 
+_FPM_SCALE_DECLS_RE = re.compile(
+    r'^(?:__inline__ fpm_t __attribute__\(\(__always_inline__, __nodebug__\)\)\s+'
+    r'__arm_set_fpm_(?:lscale|nscale|lscale2)\([^\n]+\);\n)+',
+    re.M,
+)
+
+
+def patch_clang_headers(src: str) -> None:
+    """Works around LLVM #238025 in Clang builds between 22287cb048 and 1ac17ec2bf.
+
+    Without Clang modules (disabled for xwin on Windows), UCRT <wchar.h> includes
+    <arm_neon.h> inside libc++'s extern "C++" block, so unwrapped __arm_set_fpm_*
+    declarations in arm_vector_types.h clash with the implicit C-linkage builtins.
+    """
+    clang_lib = Path(src) / 'third_party/llvm-build/Release+Asserts/lib/clang'
+    for header in sorted(clang_lib.glob('*/include/arm_vector_types.h')):
+        text = header.read_text(encoding='utf-8')
+        m = _FPM_SCALE_DECLS_RE.search(text)
+        if not m:
+            continue
+        prefix = text[:m.start()]
+        if prefix.endswith('#ifdef __cplusplus\nextern "C" {\n#endif\n'):
+            continue
+        patched = (
+            prefix
+            + '#ifdef __cplusplus\nextern "C" {\n#endif\n'
+            + m.group(0)
+            + '#ifdef __cplusplus\n}\n#endif\n'
+            + text[m.end():]
+        )
+        header.write_text(patched, encoding='utf-8')
+        note('patched %s for C linkage on FPM scale helpers (LLVM #238025)' % header)
+
+
 def cmd_toolchain(args: argparse.Namespace) -> None:
     work = os.path.abspath(args.work)
     src = os.path.join(work, 'src')
@@ -372,6 +406,7 @@ def cmd_toolchain(args: argparse.Namespace) -> None:
         f.write('target_os = %r\n' % (['win'] if with_win else []))
     env = dict(os.environ, CDS_CLANG_BUCKET_OVERRIDE='file://' + mirror)
     run([sys.executable, os.path.join(src, 'tools/clang/scripts/update.py')], env=env)
+    patch_clang_headers(src)
     run([sys.executable, os.path.join(src, 'tools/rust/update_rust.py')], env=env)
 
     plat = CIPD_PLATFORM[host]

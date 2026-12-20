@@ -47,6 +47,57 @@ class ToolchainTest(unittest.TestCase):
                         expected,
                     )
 
+    def test_patch_clang_headers_fpm_scale_linkage(self) -> None:
+        unwrapped = (
+            'static __inline__ fpm_t __attribute__((__always_inline__, __nodebug__))\n'
+            '__arm_set_fpm_overflow_cvt(fpm_t __fpm, enum __ARM_FPM_OVERFLOW __behaviour) {\n'
+            '  return (__fpm & ~0x8000ull) | ((fpm_t)__behaviour << 15u);\n'
+            '}\n\n'
+            '__inline__ fpm_t __attribute__((__always_inline__, __nodebug__)) __arm_set_fpm_lscale(fpm_t __fpm, uint64_t __scale);\n'
+            '__inline__ fpm_t __attribute__((__always_inline__, __nodebug__)) __arm_set_fpm_nscale(fpm_t __fpm, int64_t __scale);\n'
+            '__inline__ fpm_t __attribute__((__always_inline__, __nodebug__))  __arm_set_fpm_lscale2(fpm_t __fpm, uint64_t __scale);\n\n'
+            'typedef __attribute__((neon_vector_type(8))) int8_t int8x8_t;\n'
+        )
+        expected = (
+            'static __inline__ fpm_t __attribute__((__always_inline__, __nodebug__))\n'
+            '__arm_set_fpm_overflow_cvt(fpm_t __fpm, enum __ARM_FPM_OVERFLOW __behaviour) {\n'
+            '  return (__fpm & ~0x8000ull) | ((fpm_t)__behaviour << 15u);\n'
+            '}\n\n'
+            '#ifdef __cplusplus\n'
+            'extern "C" {\n'
+            '#endif\n'
+            '__inline__ fpm_t __attribute__((__always_inline__, __nodebug__)) __arm_set_fpm_lscale(fpm_t __fpm, uint64_t __scale);\n'
+            '__inline__ fpm_t __attribute__((__always_inline__, __nodebug__)) __arm_set_fpm_nscale(fpm_t __fpm, int64_t __scale);\n'
+            '__inline__ fpm_t __attribute__((__always_inline__, __nodebug__))  __arm_set_fpm_lscale2(fpm_t __fpm, uint64_t __scale);\n'
+            '#ifdef __cplusplus\n'
+            '}\n'
+            '#endif\n\n'
+            'typedef __attribute__((neon_vector_type(8))) int8_t int8x8_t;\n'
+        )
+        legacy = (
+            'static __inline__ fpm_t __attribute__((__always_inline__, __nodebug__))\n'
+            '__arm_set_fpm_lscale(fpm_t __fpm, uint64_t __scale) {\n'
+            '  return __fpm;\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as work:
+            src = Path(work) / 'src'
+            header = src / 'third_party/llvm-build/Release+Asserts/lib/clang/24/include/arm_vector_types.h'
+            header.parent.mkdir(parents=True)
+            header.write_text(unwrapped, encoding='utf-8')
+
+            engine.patch_clang_headers(str(src))
+            self.assertEqual(header.read_text(encoding='utf-8'), expected)
+
+            # Idempotent when re-run or already fixed upstream (LLVM #238025).
+            engine.patch_clang_headers(str(src))
+            self.assertEqual(header.read_text(encoding='utf-8'), expected)
+
+            # Older Clang headers with inline definitions are untouched.
+            header.write_text(legacy, encoding='utf-8')
+            engine.patch_clang_headers(str(src))
+            self.assertEqual(header.read_text(encoding='utf-8'), legacy)
+
 
 class ReleaseTagTest(unittest.TestCase):
     def test_encode_chromium_version(self):
