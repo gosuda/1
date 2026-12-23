@@ -252,76 +252,232 @@ func (named *sessionNamedObjects) finishTemporary(committed bool) {
 	}
 }
 
-func (named *sessionNamedObjects) applyTemporaryCommand(ctx context.Context, bound *bind.BoundObjectCommand, limits model.DescriptorLimits) ([]*model.Descriptor, error) {
+func (named *sessionNamedObjects) applyTemporaryCommand(ctx context.Context, bound *bind.BoundObjectCommand, limits model.DescriptorLimits) ([]*model.Descriptor, []bind.ObjectMutation, error) {
 	mark := len(named.temporaryChanges)
 	drops := bound.Drops()
+	requestedDrops := make(map[model.ObjectID]bool, len(drops))
+	for _, descriptor := range drops {
+		if descriptor != nil {
+			requestedDrops[descriptor.ID()] = true
+		}
+	}
 	if len(drops) != 0 {
-		expanded, err := named.planTemporaryDrops(ctx, drops, bound.Cascade(), limits)
+		expanded, err := named.planTemporaryDrops(ctx, drops, bound.Updates(), bound.Cascade(), limits)
 		if err != nil {
 			named.rollbackTemporary(mark)
-			return nil, err
+			return nil, nil, err
 		}
 		drops = expanded
+	}
+	dropped := make(map[model.ObjectID]bool, len(drops))
+	for _, descriptor := range drops {
+		if descriptor != nil {
+			dropped[descriptor.ID()] = true
+		}
 	}
 	for _, descriptor := range drops {
 		if err := named.dropTemporary(descriptor); err != nil {
 			named.rollbackTemporary(mark)
-			return nil, err
+			return nil, nil, err
 		}
 	}
+	effectiveUpdates := make([]bind.ObjectMutation, 0, len(bound.Updates()))
+	updateIndex := make(map[model.ObjectID]int, len(bound.Updates()))
 	for _, update := range bound.Updates() {
+		if update.Base != nil && dropped[update.Base.ID()] {
+			continue
+		}
+		if update.Base != nil {
+			updateIndex[update.Base.ID()] = len(effectiveUpdates)
+		}
+		effectiveUpdates = append(effectiveUpdates, update)
+	}
+	if len(drops) > len(requestedDrops) {
+		type cascadedParent struct {
+			children map[model.ObjectID]bool
+		}
+		parentDrops := make(map[model.ObjectID]*cascadedParent)
+		for _, descriptor := range drops {
+			if descriptor == nil || requestedDrops[descriptor.ID()] {
+				continue
+			}
+			table, ok := descriptor.Table()
+			if !ok || len(table.Parents) == 0 || table.PartitionState == model.PartitionDetachPending {
+				continue
+			}
+			for _, parentID := range table.Parents {
+				if dropped[parentID] {
+					continue
+				}
+				entry := parentDrops[parentID]
+				if entry == nil {
+					entry = &cascadedParent{children: make(map[model.ObjectID]bool)}
+					parentDrops[parentID] = entry
+				}
+				entry.children[descriptor.ID()] = true
+			}
+		}
+		if len(parentDrops) != 0 {
+			parentIDs := make([]model.ObjectID, 0, len(parentDrops))
+			for id := range parentDrops {
+				parentIDs = append(parentIDs, id)
+			}
+			slices.Sort(parentIDs)
+			for _, parentID := range parentIDs {
+				entry := parentDrops[parentID]
+				idx, hasExisting := updateIndex[parentID]
+				var base, current *model.Descriptor
+				if hasExisting {
+					base, current = effectiveUpdates[idx].Base, effectiveUpdates[idx].Next
+				} else {
+					live, ok := named.temporary[parentID]
+					if !ok || live == nil {
+						continue
+					}
+					base, current = live, live
+				}
+				spec, specErr := current.SpecWithin(ctx, limits)
+				if specErr != nil || spec.Table == nil || uint32(len(entry.children)) > spec.Table.InheritanceChildren {
+					named.rollbackTemporary(mark)
+					if specErr != nil {
+						return nil, nil, specErr
+					}
+					return nil, nil, model.ErrInvalidDescriptor
+				}
+				nextTable := *spec.Table
+				nextTable.InheritanceChildren -= uint32(len(entry.children))
+				if nextTable.PartitionDefault != 0 && entry.children[nextTable.PartitionDefault] {
+					nextTable.PartitionDefault = 0
+				}
+				spec.Table = &nextTable
+				spec.Version = base.Version() + 1
+				nextDesc, descErr := model.NewDescriptor(ctx, spec, limits)
+				if descErr != nil {
+					named.rollbackTemporary(mark)
+					return nil, nil, descErr
+				}
+				if hasExisting {
+					effectiveUpdates[idx].Next = nextDesc
+				} else {
+					updateIndex[parentID] = len(effectiveUpdates)
+					effectiveUpdates = append(effectiveUpdates, bind.ObjectMutation{Base: base, Next: nextDesc})
+				}
+			}
+		}
+	}
+	for _, update := range effectiveUpdates {
 		if err := named.setTemporary(update.Next); err != nil {
 			named.rollbackTemporary(mark)
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	for _, descriptor := range bound.Creates() {
 		if err := named.setTemporary(descriptor); err != nil {
 			named.rollbackTemporary(mark)
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return drops, nil
+	return drops, effectiveUpdates, nil
 }
 
-func (named *sessionNamedObjects) planTemporaryDrops(ctx context.Context, requested []*model.Descriptor, cascade bool, limits model.DescriptorLimits) ([]*model.Descriptor, error) {
+func (named *sessionNamedObjects) planTemporaryDrops(ctx context.Context, requested []*model.Descriptor, updates []bind.ObjectMutation, cascade bool, limits model.DescriptorLimits) ([]*model.Descriptor, error) {
 	targets := make(map[model.ObjectID]*model.Descriptor, len(requested))
 	for _, d := range requested {
 		if d != nil {
 			targets[d.ID()] = d
 		}
 	}
+	updatedByID := make(map[model.ObjectID]*model.Descriptor, len(updates))
+	for _, update := range updates {
+		if update.Base != nil && update.Next != nil {
+			updatedByID[update.Base.ID()] = update.Next
+		}
+	}
+	byID := make(map[model.ObjectID]*model.Descriptor)
 	dependents := make(map[model.ObjectID][]*model.Descriptor)
+	depsByID := make(map[model.ObjectID][]model.ObjectID)
+	autoChildren := make(map[model.ObjectID][]*model.Descriptor)
+	tableRowType := make(map[model.ObjectID]model.ObjectID)
 	for _, d := range named.temporaryDescriptors() {
 		id := d.ID()
-		inTargets := targets[id] != nil
-		spec, err := d.SpecWithin(ctx, limits)
+		byID[id] = d
+		effective := d
+		if replacement := updatedByID[id]; replacement != nil {
+			effective = replacement
+		}
+		spec, err := effective.SpecWithin(ctx, limits)
 		if err != nil {
 			return nil, err
 		}
-		checkDep := func(depID model.ObjectID) error {
+		if spec.Table != nil {
+			if spec.Table.RowType != 0 {
+				tableRowType[id] = spec.Table.RowType
+			}
+			if spec.Table.PartitionBound != nil && spec.Table.PartitionState != model.PartitionDetachPending && len(spec.Table.Parents) == 1 {
+				autoChildren[spec.Table.Parents[0]] = append(autoChildren[spec.Table.Parents[0]], d)
+			}
+		}
+		if spec.Index != nil && spec.Index.Table != 0 {
+			autoChildren[spec.Index.Table] = append(autoChildren[spec.Index.Table], d)
+		}
+		if spec.Sequence != nil && spec.Sequence.OwnerTable != 0 {
+			autoChildren[spec.Sequence.OwnerTable] = append(autoChildren[spec.Sequence.OwnerTable], d)
+		}
+		if spec.Type != nil {
+			if spec.Type.Relation != 0 {
+				autoChildren[spec.Type.Relation] = append(autoChildren[spec.Type.Relation], d)
+			}
+			if spec.Type.DeclaredKind() == model.TypeKindArray && spec.Type.Base != 0 {
+				autoChildren[spec.Type.Base] = append(autoChildren[spec.Type.Base], d)
+			}
+		}
+		recordDep := func(depID model.ObjectID) {
 			if depID == 0 || depID == id {
-				return nil
+				return
 			}
-			if !inTargets && !cascade && targets[depID] != nil {
-				return &model.Error{Code: "2BP01", Message: "cannot drop object because other objects depend on it"}
-			}
+			depsByID[id] = append(depsByID[id], depID)
 			dependents[depID] = append(dependents[depID], d)
-			return nil
 		}
 		if d.Name().Parent != 0 {
-			if err := checkDep(d.Name().Parent); err != nil {
-				return nil, err
-			}
+			recordDep(d.Name().Parent)
 		}
 		if dt, ok := d.DeclaredType(); ok && dt.Relation != 0 {
-			if err := checkDep(dt.Relation); err != nil {
-				return nil, err
-			}
+			recordDep(dt.Relation)
 		}
 		for _, dep := range spec.Dependencies {
-			if err := checkDep(dep.Object); err != nil {
-				return nil, err
+			recordDep(dep.Object)
+		}
+	}
+	autoQueue := make([]model.ObjectID, 0, len(targets))
+	for id := range targets {
+		autoQueue = append(autoQueue, id)
+	}
+	slices.Sort(autoQueue)
+	for head := 0; head < len(autoQueue); head++ {
+		current := autoQueue[head]
+		children := slices.Clone(autoChildren[current])
+		if rowTypeID := tableRowType[current]; rowTypeID != 0 {
+			if rowType := byID[rowTypeID]; rowType != nil {
+				children = append(children, rowType)
+			}
+		}
+		for _, child := range children {
+			if child == nil || targets[child.ID()] != nil {
+				continue
+			}
+			targets[child.ID()] = child
+			autoQueue = append(autoQueue, child.ID())
+		}
+	}
+	if !cascade {
+		for id, deps := range depsByID {
+			if targets[id] != nil {
+				continue
+			}
+			for _, depID := range deps {
+				if targets[depID] != nil {
+					return nil, &model.Error{Code: "2BP01", Message: "cannot drop object because other objects depend on it"}
+				}
 			}
 		}
 	}
@@ -735,7 +891,9 @@ func (transactions *Transactions) admitTemporaryDescriptors(ctx context.Context,
 		}
 		columns.Builtin.Types = transactions.statementTypes
 		columns.Temporal = transactions.temporal
-		declarationOptions := DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: options.Indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes}
+		indexes := options.Indexes
+		indexes.Builtin = mergeSessionBuiltin(columns.Builtin, options.Indexes.Builtin)
+		declarationOptions := DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes}
 		admitted, err := declarationTargets(ctx, transactions.transaction, snapshot, descriptors, declarationOptions, false)
 		if err != nil {
 			return err

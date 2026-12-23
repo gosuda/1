@@ -292,29 +292,68 @@ func (database *Catalog) compose(ctx context.Context) error {
 	options := database.transactionOptions()
 	builtins := database.settings.BuiltinOptions(defaultCollation, defaultCollation)
 	database.declaredTypes = session.NewDeclaredTypeCache()
-	keyEncoders, err := session.NewDeclaredTypeKeyEncoderFactory(database.keys, *database.typeRuntimeOptions(builtins), database.declaredTypes)
-	if err != nil {
+	snapshotBuiltins := func(ctx context.Context, snapshot *catalog.CatalogSnapshot) (builtin.ResolveOptions, error) {
+		runtimeOpts := *database.typeRuntimeOptions(builtins)
+		types, err := database.declaredTypes.Runtime(ctx, snapshot, runtimeOpts)
+		if err != nil {
+			return builtin.ResolveOptions{}, err
+		}
+		resolved := runtimeOpts.Expressions.Builtin
+		resolved.Types = types
+		return resolved, nil
+	}
+	if err := database.limits.Validate(); err != nil {
 		return err
+	}
+	keyEncoders := func(ctx context.Context, snapshot *catalog.CatalogSnapshot) (schema.KeyCodec, error) {
+		resolved, err := snapshotBuiltins(ctx, snapshot)
+		if err != nil {
+			return nil, err
+		}
+		return database.keys.WithResolveOptions(resolved), nil
+	}
+	indexExpressionOptions := session.IndexExpressionOptions{
+		Binding: database.irLimits(), Evaluation: expr.DefaultLimits(), InputBytes: 1 << 20, ResultBytes: 1 << 20,
+		Builtin: builtins,
+	}
+	columnExpressionOptions := session.ColumnExpressionOptions{
+		Binding: database.irLimits(), Evaluation: expr.DefaultLimits(), InputBytes: 1 << 20, ResultBytes: 1 << 20,
+		Builtin: builtins,
 	}
 	if database.policies, err = schema.NewIndexPolicyProvider(ctx, schema.IndexPolicyOptions{
 		Catalog: database.catalog, Views: database.manager, Jobs: database.indexJobs,
 		Encoders: keyEncoders,
-		Expressions: session.IndexExpressionOptions{
-			Binding: database.irLimits(), Evaluation: expr.DefaultLimits(), InputBytes: 1 << 20, ResultBytes: 1 << 20,
-		}.ForSnapshot,
-		Columns: session.ColumnExpressionOptions{
-			Binding: database.irLimits(), Evaluation: expr.DefaultLimits(), InputBytes: 1 << 20, ResultBytes: 1 << 20,
-			Builtin: builtins,
-		}.ForSnapshot,
-		Generations: session.GenerationExpressionOptions{
-			Columns: session.ColumnExpressionOptions{
-				Binding: database.irLimits(), Evaluation: expr.DefaultLimits(), InputBytes: 1 << 20, ResultBytes: 1 << 20,
-				Builtin: builtins,
-			},
-			Indexes: session.IndexExpressionOptions{
-				Binding: database.irLimits(), Evaluation: expr.DefaultLimits(), InputBytes: 1 << 20, ResultBytes: 1 << 20,
-			},
-		}.ForSnapshot,
+		Expressions: func(ctx context.Context, snapshot *catalog.CatalogSnapshot) (schema.IndexExpressions, error) {
+			resolved, err := snapshotBuiltins(ctx, snapshot)
+			if err != nil {
+				return nil, err
+			}
+			opts := indexExpressionOptions
+			opts.Builtin = resolved
+			return opts.ForSnapshot(ctx, snapshot)
+		},
+		Columns: func(ctx context.Context, snapshot *catalog.CatalogSnapshot) (schema.ColumnExpressions, error) {
+			resolved, err := snapshotBuiltins(ctx, snapshot)
+			if err != nil {
+				return nil, err
+			}
+			opts := columnExpressionOptions
+			opts.Builtin = resolved
+			return opts.ForSnapshot(ctx, snapshot)
+		},
+		Generations: func(ctx context.Context, snapshot *catalog.CatalogSnapshot, job schema.JobDefinition) (schema.GenerationExpressions, error) {
+			resolved, err := snapshotBuiltins(ctx, snapshot)
+			if err != nil {
+				return nil, err
+			}
+			opts := session.GenerationExpressionOptions{
+				Columns: columnExpressionOptions,
+				Indexes: indexExpressionOptions,
+			}
+			opts.Columns.Builtin = resolved
+			opts.Indexes.Builtin = resolved
+			return opts.ForSnapshot(ctx, snapshot, job)
+		},
 		Limits: schema.IndexLimits{MetadataBytes: 8 << 20, EntryBytes: 32 << 20, MaxColumns: 1024},
 	}); err != nil {
 		return err
@@ -405,21 +444,22 @@ func (database *Catalog) compose(ctx context.Context) error {
 		txns:      database.txns,
 		id:        1,
 	}
-	if !database.readOnly {
-		database.schedulerStarted = true
-		go func() {
-			// The scheduler's execution error is collected by Close before the
-			// backend is released; a background scheduler without a collector
-			// would drop job failures silently.
-			database.schedulerErr <- database.scheduler.Run(database.workerCtx)
-		}()
-	}
 	if err := database.openCatalog(ctx); err != nil {
 		return err
+	}
+	if database.native != nil {
+		database.txns.SetInformationSchema(database.native.Registry)
 	}
 	if database.readOnly {
 		return nil
 	}
+	database.schedulerStarted = true
+	go func() {
+		// The scheduler's execution error is collected by Close before the
+		// backend is released; a background scheduler without a collector
+		// would drop job failures silently.
+		database.schedulerErr <- database.scheduler.Run(database.workerCtx)
+	}()
 	// The retention coordinator refuses to run without the durable policy, so the
 	// policy is installed before the loop starts and one code path serves both a
 	// fresh directory and a pre-existing one that predates the policy.
@@ -679,7 +719,7 @@ func writeFenceSecret(directory string, secret [nativeFenceSecretSize]byte, encr
 	if _, err := file.Write(encoded); err != nil {
 		return errors.Join(err, file.Close(), os.Remove(pendingPath))
 	}
-	if err := file.Sync(); err != nil {
+	if err := syncFile(file); err != nil {
 		return errors.Join(err, file.Close(), os.Remove(pendingPath))
 	}
 	if err := file.Close(); err != nil {

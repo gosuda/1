@@ -315,7 +315,7 @@ func (transactions *Transactions) runAlterTableIdentitySequence(ctx context.Cont
 	options.Binding.Bind.CurrentRole = transactions.settings.CurrentRole()
 	options.Binding.Bind.SessionUser = transactions.settings.SessionUser()
 	options.Binding.Owner = transactions.settings.Principal().OID()
-	options.Binding.Bind.Builtin = transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation)
+	options.Binding.Bind.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation), options.Binding.Bind.Builtin)
 	options.Binding.Bind.Temporal = transactions.temporal
 	options.Binding.Identities = sequenceIdentityAllocator{jobs: transactions.sequences.config.Identities, transaction: transactions.transaction}
 	alterSequence, err := transactions.bindIdentitySequenceAlter(ctx, statement, options)
@@ -362,6 +362,7 @@ func (transactions *Transactions) bindIdentitySequenceAlter(ctx context.Context,
 	if err := transactions.activateDeclaredTypes(ctx, snapshot, options.Binding.Bind.Builtin); err != nil {
 		return nil, errors.Join(err, snapshot.Close(), view.Close())
 	}
+	options.Binding.Bind.Builtin.Types = transactions.statementTypes
 	bound, bindErr := bind.BindIdentitySequenceAlter(ctx, statement, snapshot, options.Binding)
 	return bound, errors.Join(bindErr, snapshot.Close(), view.Close())
 }
@@ -557,7 +558,7 @@ func (transactions *Transactions) populateObjectCommand(ctx context.Context, bou
 			err = rejectPreparedEnvironment(*environment, err)
 		}
 	}()
-	environment.Builtin = transactions.settings.BuiltinOptions(environment.Builtin.Collation, environment.Builtin.DefaultCollation)
+	environment.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(environment.Builtin.Collation, environment.Builtin.DefaultCollation), environment.Builtin)
 	resources := transactions.settings.Resources()
 	if err := environment.Query.Constrain(resources.EffectiveWorkMemoryBytes, resources.EffectiveTempFileBytes); err != nil {
 		return 0, err
@@ -828,7 +829,7 @@ func ExecuteObjectCommand(ctx context.Context, transactions *Transactions, node 
 		options.Binding.Bind.CurrentRole = transactions.settings.CurrentRole()
 		options.Binding.Bind.SessionUser = transactions.settings.SessionUser()
 		options.Binding.Owner = transactions.settings.Principal().OID()
-		options.Binding.Bind.Builtin = transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation)
+		options.Binding.Bind.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation), options.Binding.Bind.Builtin)
 		options.Binding.Bind.Temporal = transactions.temporal
 		options.Binding.Identities = sequenceIdentityAllocator{jobs: transactions.sequences.config.Identities, transaction: transactions.transaction}
 		options.Binding.Encoder = transactions.options.KeyEncoder
@@ -867,11 +868,14 @@ func ExecuteObjectCommand(ctx context.Context, transactions *Transactions, node 
 			return model.ErrInvalidDescriptor
 		}
 		temporaryCommand := objectCommandTemporary(ctx, bound, options.Binding.Descriptors)
+		var lockedSet map[model.ObjectID]bool
 		lockedForValidation := false
 		if len(bound.Validations()) != 0 {
 			if !temporaryCommand {
-				if err := transactions.lockObjectCommandDescriptors(ctx, bound); err != nil {
-					return err
+				var lockErr error
+				lockedSet, lockErr = transactions.lockObjectCommandDescriptorsWithDrops(ctx, bound, options)
+				if lockErr != nil {
+					return lockErr
 				}
 				lockedForValidation = true
 			}
@@ -883,18 +887,19 @@ func ExecuteObjectCommand(ctx context.Context, transactions *Transactions, node 
 		var stageErr error
 		if temporaryCommand {
 			transactions.named.temporaryOptions = &options
-			droppedTemp, err := transactions.named.applyTemporaryCommand(ctx, bound, options.Binding.Descriptors)
+			droppedTemp, updatedTemp, err := transactions.named.applyTemporaryCommand(ctx, bound, options.Binding.Descriptors)
 			if err != nil {
 				return err
 			}
-			stageErr = transactions.stageTemporaryObjectCommand(ctx, bound, droppedTemp, options)
+			stageErr = transactions.stageTemporaryObjectCommand(ctx, bound, droppedTemp, updatedTemp, options)
 		} else {
 			if !lockedForValidation {
-				if err := transactions.lockObjectCommandDescriptors(ctx, bound); err != nil {
-					return err
+				lockedSet, stageErr = transactions.lockObjectCommandDescriptorsWithDrops(ctx, bound, options)
+				if stageErr != nil {
+					return stageErr
 				}
 			}
-			admission, stageErr = transactions.stageObjectCommandAdmission(ctx, bound, options)
+			admission, stageErr = transactions.stageObjectCommandAdmissionLocked(ctx, bound, options, lockedSet)
 		}
 		if stageErr != nil {
 			return stageErr
@@ -923,17 +928,67 @@ func ExecuteObjectCommand(ctx context.Context, transactions *Transactions, node 
 	return result, err
 }
 func (transactions *Transactions) lockObjectCommandDescriptors(ctx context.Context, command *bind.BoundObjectCommand) error {
+	idSet := make(map[model.ObjectID]struct{}, len(command.Updates())+len(command.Drops()))
 	for _, update := range command.Updates() {
-		if err := transactions.sequences.config.Catalog.LockDescriptor(ctx, transactions.transaction, update.Base.ID()); err != nil {
-			return err
-		}
+		idSet[update.Base.ID()] = struct{}{}
 	}
 	for _, descriptor := range command.Drops() {
-		if err := transactions.sequences.config.Catalog.LockDescriptor(ctx, transactions.transaction, descriptor.ID()); err != nil {
+		idSet[descriptor.ID()] = struct{}{}
+	}
+	ids := make([]model.ObjectID, 0, len(idSet))
+	for id := range idSet {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if err := transactions.sequences.config.Catalog.LockDescriptor(ctx, transactions.transaction, id); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (transactions *Transactions) lockObjectCommandDescriptorsWithDrops(ctx context.Context, command *bind.BoundObjectCommand, options ObjectCommandOptions) (map[model.ObjectID]bool, error) {
+	store := transactions.sequences.config.Catalog
+	idSet := make(map[model.ObjectID]bool, len(command.Updates())+len(command.Drops()))
+	for _, update := range command.Updates() {
+		idSet[update.Base.ID()] = true
+	}
+	for _, descriptor := range command.Drops() {
+		idSet[descriptor.ID()] = true
+	}
+	if len(command.Drops()) != 0 {
+		dependencies := slicesCloneReadDependencies(options.Dependencies)
+		for _, dependency := range command.Dependencies() {
+			dependencies = append(dependencies, store.DescriptorDependency(dependency.Object))
+		}
+		for _, descriptor := range command.Drops() {
+			dependencies = append(dependencies, store.DescriptorDependency(descriptor.ID()))
+		}
+		plannedDrops, err := transactions.planObjectDrops(ctx, dependencies, command, options.MaxDescriptors)
+		if err != nil {
+			return nil, err
+		}
+		for _, descriptor := range plannedDrops {
+			idSet[descriptor.ID()] = true
+			if table, ok := descriptor.Table(); ok {
+				for _, parentID := range table.Parents {
+					idSet[parentID] = true
+				}
+			}
+		}
+	}
+	ids := make([]model.ObjectID, 0, len(idSet))
+	for id := range idSet {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if err := store.LockDescriptor(ctx, transactions.transaction, id); err != nil {
+			return nil, err
+		}
+	}
+	return idSet, nil
 }
 
 func (transactions *Transactions) validateObjectConstraints(ctx context.Context, command *bind.BoundObjectCommand, options ObjectCommandOptions) (err error) {
@@ -1009,7 +1064,10 @@ func (transactions *Transactions) validateObjectConstraints(ctx context.Context,
 }
 
 func (transactions *Transactions) bindObjectCommand(ctx context.Context, node *zpgparse.Node, options ObjectCommandOptions) (*bind.BoundObjectCommand, error) {
-	dependencies := options.Dependencies
+	dependencies := slicesCloneReadDependencies(options.Dependencies)
+	if transactions.typeRuntime != nil {
+		dependencies = append(catalogLayoutDependencies(transactions.sequences.config.Catalog), dependencies...)
+	}
 	if node.GetDropRoleStmt() != nil {
 		// Role-name ACL references are discovered across object namespaces.
 		// Declare those reads under the existing catalog discovery budget.
@@ -1033,6 +1091,7 @@ func (transactions *Transactions) bindObjectCommand(ctx context.Context, node *z
 	if err := transactions.activateDeclaredTypes(ctx, snapshot, options.Binding.Bind.Builtin); err != nil {
 		return nil, errors.Join(err, snapshot.Close(), view.Close())
 	}
+	options.Binding.Bind.Builtin.Types = transactions.statementTypes
 	bound, handled, bindErr := bind.BindObjectCommand(ctx, node, snapshot, options.Binding)
 	if !handled && bindErr == nil {
 		bindErr = errPreparedInvocation
@@ -1068,7 +1127,7 @@ func objectCommandTemporary(ctx context.Context, bound *bind.BoundObjectCommand,
 	}
 	return false
 }
-func (transactions *Transactions) stageTemporaryObjectCommand(ctx context.Context, bound *bind.BoundObjectCommand, drops []*model.Descriptor, options ObjectCommandOptions) error {
+func (transactions *Transactions) stageTemporaryObjectCommand(ctx context.Context, bound *bind.BoundObjectCommand, drops []*model.Descriptor, updates []bind.ObjectMutation, options ObjectCommandOptions) error {
 	if bound == nil {
 		return errPreparedInvocation
 	}
@@ -1121,17 +1180,22 @@ func (transactions *Transactions) stageTemporaryObjectCommand(ctx context.Contex
 				return catalog.ErrDescriptorChanged
 			}
 		}
-		if objectDeclarationNeedsAdmission(bound) {
-			descriptors := bound.Creates()
-			for _, update := range bound.Updates() {
-				if update.Base != nil && update.Next != nil && update.Base.Physical().Generation != update.Next.Physical().Generation {
-					descriptors = append(descriptors, update.Next)
-				}
+		var descriptors []*model.Descriptor
+		descriptors = append(descriptors, bound.Creates()...)
+		for _, update := range updates {
+			if update.Base != nil && update.Next != nil && (update.Next.Kind() == model.ObjectTable || update.Next.Kind() == model.ObjectMaterializedView) &&
+				(update.Base.Physical().Generation != update.Next.Physical().Generation || update.Base.Version() != update.Next.Version()) {
+				descriptors = append(descriptors, update.Next)
 			}
+		}
+		if descriptorsNeedAdmission(descriptors) {
 			columns := options.Columns
-			columns.Builtin = transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation)
+			columns.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation), options.Columns.Builtin)
+			columns.Builtin.Types = transactions.statementTypes
 			columns.Temporal = transactions.temporal
-			admitted, err := admitDeclaration(ctx, transactions.transaction, snapshot, descriptors, DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: options.Indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes})
+			indexes := options.Indexes
+			indexes.Builtin = mergeSessionBuiltin(columns.Builtin, options.Indexes.Builtin)
+			admitted, err := admitDeclaration(ctx, transactions.transaction, snapshot, descriptors, DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes})
 			if err != nil {
 				return err
 			}
@@ -1154,6 +1218,10 @@ func (transactions *Transactions) stageObjectCommand(ctx context.Context, bound 
 // declaration admission result, which owns the mutation targets of the
 // relations the command created.
 func (transactions *Transactions) stageObjectCommandAdmission(ctx context.Context, bound *bind.BoundObjectCommand, options ObjectCommandOptions) (*DeclarationResult, error) {
+	return transactions.stageObjectCommandAdmissionLocked(ctx, bound, options, nil)
+}
+
+func (transactions *Transactions) stageObjectCommandAdmissionLocked(ctx context.Context, bound *bind.BoundObjectCommand, options ObjectCommandOptions, lockedSet map[model.ObjectID]bool) (*DeclarationResult, error) {
 	if bound == nil {
 		return nil, errPreparedInvocation
 	}
@@ -1164,9 +1232,12 @@ func (transactions *Transactions) stageObjectCommandAdmission(ctx context.Contex
 			return nil, err
 		}
 		columns := options.Columns
-		columns.Builtin = transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation)
+		columns.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation), options.Columns.Builtin)
+		columns.Builtin.Types = transactions.statementTypes
 		columns.Temporal = transactions.temporal
-		admitted, err := StageDeclaration(ctx, transactions.transaction, declaration, DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: options.Indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes})
+		indexes := options.Indexes
+		indexes.Builtin = mergeSessionBuiltin(columns.Builtin, options.Indexes.Builtin)
+		admitted, err := StageDeclaration(ctx, transactions.transaction, declaration, DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes})
 		if err == nil && admitted != nil {
 			transactions.recordUncommittedTargets(admitted.targets)
 		}
@@ -1192,6 +1263,20 @@ func (transactions *Transactions) stageObjectCommandAdmission(ctx context.Contex
 	plannedDrops, err := transactions.planObjectDrops(ctx, dependencies, bound, options.MaxDescriptors)
 	if err != nil {
 		return nil, err
+	}
+	if lockedSet != nil {
+		for _, descriptor := range plannedDrops {
+			if !lockedSet[descriptor.ID()] {
+				return nil, catalog.ErrDescriptorChanged
+			}
+			if table, ok := descriptor.Table(); ok {
+				for _, parentID := range table.Parents {
+					if !lockedSet[parentID] {
+						return nil, catalog.ErrDescriptorChanged
+					}
+				}
+			}
+		}
 	}
 	retired := append(objectUpdateRetirements(bound.Updates()), objectDescriptorRetirements(plannedDrops)...)
 	retirementID, err := transactions.prepareObjectRetirement(ctx, retired)
@@ -1221,6 +1306,18 @@ func (transactions *Transactions) stageObjectCommandAdmission(ctx context.Contex
 	if err != nil {
 		return nil, errors.Join(err, view.Close())
 	}
+	closeSnapshot := func() error {
+		var closeErr error
+		if snapshot != nil {
+			closeErr = errors.Join(closeErr, snapshot.Close())
+			snapshot = nil
+		}
+		if view != nil {
+			closeErr = errors.Join(closeErr, view.Close())
+			view = nil
+		}
+		return closeErr
+	}
 	var admission *DeclarationResult
 	err = func() error {
 		for _, dependency := range bound.Dependencies() {
@@ -1237,7 +1334,21 @@ func (transactions *Transactions) stageObjectCommandAdmission(ctx context.Contex
 		for i := range updates {
 			catalogUpdates[i] = catalog.ObjectUpdate{Base: updates[i].Base, Next: updates[i].Next}
 		}
-		changes, _, err := store.ApplyObjectChanges(ctx, snapshot, catalog.ObjectChangeSet{Creates: bound.Creates(), Updates: catalogUpdates, Drops: bound.Drops(), Cascade: bound.Cascade(), MaxDescriptors: options.MaxDescriptors})
+		if len(bound.Drops()) != 0 {
+			verifiedDrops, planErr := store.PlanObjectDropsWithUpdates(ctx, snapshot, bound.Drops(), catalogUpdates, bound.Cascade(), options.MaxDescriptors)
+			if planErr != nil {
+				return planErr
+			}
+			if len(verifiedDrops) != len(plannedDrops) {
+				return catalog.ErrDescriptorChanged
+			}
+			for i := range verifiedDrops {
+				if verifiedDrops[i].ID() != plannedDrops[i].ID() || verifiedDrops[i].Version() != plannedDrops[i].Version() {
+					return catalog.ErrDescriptorChanged
+				}
+			}
+		}
+		changes, _, effectiveUpdates, err := store.ApplyObjectChangesDetailed(ctx, snapshot, catalog.ObjectChangeSet{Creates: bound.Creates(), Updates: catalogUpdates, Drops: bound.Drops(), Cascade: bound.Cascade(), MaxDescriptors: options.MaxDescriptors})
 		if err != nil {
 			return err
 		}
@@ -1250,18 +1361,74 @@ func (transactions *Transactions) stageObjectCommandAdmission(ctx context.Contex
 				return err
 			}
 		}
-		if objectDeclarationNeedsAdmission(bound) {
-			overlay := bound.Creates()
-			for _, update := range bound.Updates() {
+		overlay := slices.Clone(bound.Creates())
+		for _, update := range effectiveUpdates {
+			if update.Next != nil {
 				overlay = append(overlay, update.Next)
 			}
-			if err := snapshot.AddSessionOverlay(overlay); err != nil {
+		}
+		if descriptorsNeedAdmission(overlay) {
+			// Close the pre-mutation snapshot and open a post-mutation ReadView
+			// so admission observes the exact post-drop, post-update catalog
+			// state (no dropped partitions or dropped FK tables in hierarchy
+			// or relational constraint scans).
+			if err := closeSnapshot(); err != nil {
 				return err
 			}
+			admitDeps, err := catalogDiscoveryDependencies(ctx, transactions.transaction, store, catalogDiscovery{}, dependencies, options.Limits.MetadataBytes)
+			if err != nil {
+				return err
+			}
+			hasRelationalInventory := false
+			if declarationNeedsHierarchy(overlay) {
+				admitDeps, err = declarationRelationalCatalogDependencies(ctx, transactions.transaction, store, admitDeps, options.Limits.MetadataBytes)
+				if err != nil {
+					return err
+				}
+				hasRelationalInventory = true
+			}
+			view, err = transactions.transaction.ReadView(ctx, admitDeps)
+			if err != nil {
+				return err
+			}
+			snapshot, err = store.TransactionSnapshot(view, catalog.BorrowReader)
+			if err != nil {
+				return err
+			}
+			inventory, relationalSchemas, err := declarationRelationalRequirements(ctx, snapshot, overlay, options.Limits.MetadataBytes)
+			if err != nil {
+				return err
+			}
+			if (inventory && !hasRelationalInventory) || (!hasRelationalInventory && len(relationalSchemas) != 0) {
+				if err := closeSnapshot(); err != nil {
+					return err
+				}
+				if inventory {
+					admitDeps, err = declarationRelationalCatalogDependencies(ctx, transactions.transaction, store, admitDeps, options.Limits.MetadataBytes)
+					if err != nil {
+						return err
+					}
+				} else {
+					for _, schemaID := range relationalSchemas {
+						admitDeps = append(admitDeps, store.DescriptorDependency(schemaID))
+					}
+				}
+				view, err = transactions.transaction.ReadView(ctx, admitDeps)
+				if err != nil {
+					return err
+				}
+				snapshot, err = store.TransactionSnapshot(view, catalog.BorrowReader)
+				if err != nil {
+					return err
+				}
+			}
 			columns := options.Columns
-			columns.Builtin = transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation)
+			columns.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation), options.Columns.Builtin)
+			columns.Builtin.Types = transactions.statementTypes
 			columns.Temporal = transactions.temporal
-			admitted, err := admitDeclaration(ctx, transactions.transaction, snapshot, overlay, DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: options.Indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes})
+			indexes := options.Indexes
+			indexes.Builtin = mergeSessionBuiltin(columns.Builtin, options.Indexes.Builtin)
+			admitted, err := admitDeclaration(ctx, transactions.transaction, snapshot, overlay, DeclarationOptions{Catalog: store, Encoder: transactions.options.KeyEncoder, Columns: columns, Indexes: indexes, Limits: options.Limits, PolicyBytes: options.PolicyBytes})
 			if err != nil {
 				return err
 			}
@@ -1273,7 +1440,16 @@ func (transactions *Transactions) stageObjectCommandAdmission(ctx context.Contex
 		}
 		return nil
 	}()
-	return admission, errors.Join(err, snapshot.Close(), view.Close())
+	return admission, errors.Join(err, closeSnapshot())
+}
+
+func descriptorsNeedAdmission(descriptors []*model.Descriptor) bool {
+	for _, descriptor := range descriptors {
+		if descriptor != nil && (descriptor.Kind() == model.ObjectTable || descriptor.Kind() == model.ObjectMaterializedView) {
+			return true
+		}
+	}
+	return false
 }
 
 func objectDeclarationNeedsAdmission(bound *bind.BoundObjectCommand) bool {
@@ -1304,7 +1480,12 @@ func (transactions *Transactions) planObjectDrops(ctx context.Context, dependenc
 	if err != nil {
 		return nil, errors.Join(err, view.Close())
 	}
-	planned, planErr := store.PlanObjectDrops(ctx, snapshot, bound.Drops(), bound.Cascade(), maximum)
+	updates := bound.Updates()
+	catalogUpdates := make([]catalog.ObjectUpdate, len(updates))
+	for i := range updates {
+		catalogUpdates[i] = catalog.ObjectUpdate{Base: updates[i].Base, Next: updates[i].Next}
+	}
+	planned, planErr := store.PlanObjectDropsWithUpdates(ctx, snapshot, bound.Drops(), catalogUpdates, bound.Cascade(), maximum)
 	return planned, errors.Join(planErr, snapshot.Close(), view.Close())
 }
 

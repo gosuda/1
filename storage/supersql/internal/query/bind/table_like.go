@@ -124,8 +124,23 @@ func (b *binder) appendTableLike(ctx context.Context, clause *zpgparse.TableLike
 		if len(metadata.Columns) >= options.Descriptors.MaxItems {
 			return model.ErrDescriptorLimit
 		}
-		if _, exists := columnNames[original.Name]; exists {
-			return bindError("42701", "column specified more than once", int(clause.Relation.Location)+1)
+		if existingID, exists := columnNames[original.Name]; exists {
+			existing, _ := declarationColumn(metadata.Columns, existingID)
+			if existing == nil || existing.Local {
+				return bindError("42701", "column specified more than once", int(clause.Relation.Location)+1)
+			}
+			if !sameType(existing.Layout, original.Layout) {
+				return bindError("42804", "inherited columns with the same name have incompatible definitions", int(clause.Relation.Location)+1)
+			}
+			existing.Local = true
+			existing.Nullable = existing.Nullable && original.Nullable
+			if likeOptions&tableLikeComments != 0 && existing.Description == "" {
+				existing.Description = original.Description
+			}
+			mapping[original.ID] = existingID
+			plan.columns = append(plan.columns, tableLikeColumnSource{table: source, column: original, target: existingID, options: likeOptions})
+			b.dependency(source, original.ID)
+			continue
 		}
 		metadata.ColumnIDHighWatermark++
 		copied := original
@@ -644,12 +659,20 @@ func cloneTableLikeIndexes(ctx context.Context, target *model.Descriptor, metada
 	return result, nil
 }
 
-func tableLikePersistentDependencies(dependencies []model.Dependency, plan *tableLikePlan) []model.Dependency {
+func tableLikePersistentDependencies(dependencies []model.Dependency, plan *tableLikePlan, inheritance *tableInheritancePlan) []model.Dependency {
 	if plan == nil {
 		return slices.Clone(dependencies)
 	}
+	keepParents := make(map[model.ObjectID]bool)
+	if inheritance != nil {
+		for _, parent := range inheritance.parents {
+			if parent != nil {
+				keepParents[parent.ID()] = true
+			}
+		}
+	}
 	result := slices.DeleteFunc(slices.Clone(dependencies), func(dependency model.Dependency) bool {
-		return plan.sourceObjects[dependency.Object]
+		return plan.sourceObjects[dependency.Object] && !keepParents[dependency.Object]
 	})
 	for _, dependency := range plan.dependencies {
 		result = appendIndexDependency(result, dependency)

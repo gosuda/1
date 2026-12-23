@@ -307,8 +307,8 @@ func (state *declarationState) installInheritedDefaultOIDs(metadata *model.Table
 		if !found {
 			return model.ErrInvalidDescriptor
 		}
-		inheritDefault := column.Default == nil && source.column.Default != nil
-		inheritGenerated := column.Generated == nil && source.column.Generated != nil
+		inheritDefault := column.Default == nil && column.IdentitySequence == 0 && source.column.Default != nil
+		inheritGenerated := column.Generated == nil && column.IdentitySequence == 0 && source.column.Generated != nil
 		if !inheritDefault && !inheritGenerated || allocated[source.child] {
 			continue
 		}
@@ -322,7 +322,48 @@ func (state *declarationState) installInheritedDefaultOIDs(metadata *model.Table
 	return nil
 }
 
-func rebindInheritedExpressions(ctx context.Context, target *model.Descriptor, metadata *model.TableMetadata, plan *tableInheritancePlan, snapshot CatalogSnapshot, options CreateDeclarationOptions) error {
+func hasInheritedGenerated(plan *tableInheritancePlan, column model.ColumnID) bool {
+	if plan == nil {
+		return false
+	}
+	for _, source := range plan.columns {
+		if source.child == column && source.column.Generated != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeInheritedDependency(dependencies []model.Dependency, dependency model.Dependency) []model.Dependency {
+	if dependency.Object == 0 {
+		return dependencies
+	}
+	reconciledVersion := dependency.Version
+	exactMatch := false
+	for i := range dependencies {
+		if dependencies[i].Object != dependency.Object {
+			continue
+		}
+		if dependencies[i].Version > reconciledVersion {
+			reconciledVersion = dependencies[i].Version
+		}
+		if dependencies[i].Column == dependency.Column {
+			exactMatch = true
+		}
+	}
+	for i := range dependencies {
+		if dependencies[i].Object == dependency.Object {
+			dependencies[i].Version = reconciledVersion
+		}
+	}
+	if exactMatch {
+		return dependencies
+	}
+	dependency.Version = reconciledVersion
+	return append(dependencies, dependency)
+}
+
+func rebindInheritedExpressions(ctx context.Context, target *model.Descriptor, metadata *model.TableMetadata, plan *tableInheritancePlan, snapshot CatalogSnapshot, options CreateDeclarationOptions, remaining *uint64, dependencies *[]model.Dependency) error {
 	if plan == nil {
 		return nil
 	}
@@ -338,10 +379,24 @@ func rebindInheritedExpressions(ctx context.Context, target *model.Descriptor, m
 		}
 		if !seenColumns[source.child] {
 			seenColumns[source.child] = true
-			explicitDefaults[source.child] = targetColumn.Default != nil
+			explicitDefaults[source.child] = targetColumn.Default != nil || targetColumn.ConstantDefault != nil
 			explicitGenerated[source.child] = targetColumn.Generated != nil
 		}
-		if !explicitDefaults[source.child] {
+		if explicitGenerated[source.child] {
+			if source.column.Generated == nil {
+				return bindError("42804", "inherited column is not a generated column", 0)
+			}
+			if targetColumn.GeneratedStored != source.column.GeneratedStored {
+				return bindError("42804", "inherited columns disagree about generation", 0)
+			}
+		}
+		if explicitDefaults[source.child] && source.column.Generated != nil {
+			return bindError("42804", "column inherits from generated column but specifies default", 0)
+		}
+		if targetColumn.IdentitySequence != 0 && source.column.Generated != nil {
+			return bindError("42804", "column inherits from generated column but specifies identity", 0)
+		}
+		if !explicitDefaults[source.child] && !explicitGenerated[source.child] && targetColumn.IdentitySequence == 0 {
 			var definition *model.ExpressionDefinition
 			if source.column.Default != nil {
 				var err error
@@ -354,6 +409,14 @@ func rebindInheritedExpressions(ctx context.Context, target *model.Descriptor, m
 				return bindError("42804", "inherited columns disagree about default values", 0)
 			}
 			if !inheritedDefaults[source.child] {
+				if definition != nil {
+					if err := admitIndexDefinition(definition, remaining); err != nil {
+						return err
+					}
+					for _, dep := range definition.Dependencies {
+						*dependencies = mergeInheritedDependency(*dependencies, dep)
+					}
+				}
 				targetColumn.Default = definition
 				if source.column.ConstantDefault != nil {
 					value := source.column.ConstantDefault.Clone()
@@ -375,6 +438,14 @@ func rebindInheritedExpressions(ctx context.Context, target *model.Descriptor, m
 				return bindError("42804", "inherited columns disagree about generation", 0)
 			}
 			if !inheritedGenerated[source.child] {
+				if definition != nil {
+					if err := admitIndexDefinition(definition, remaining); err != nil {
+						return err
+					}
+					for _, dep := range definition.Dependencies {
+						*dependencies = mergeInheritedDependency(*dependencies, dep)
+					}
+				}
 				targetColumn.Generated = definition
 				targetColumn.GeneratedStored = source.column.GeneratedStored
 				inheritedGenerated[source.child] = true
@@ -392,6 +463,14 @@ func rebindInheritedExpressions(ctx context.Context, target *model.Descriptor, m
 		}
 		if source.reused && !sameStructuralExpression(targetConstraint.Expression, definition) {
 			return bindError("42804", "inherited check constraint differs from parent", 0)
+		}
+		if !source.reused {
+			if err := admitIndexDefinition(definition, remaining); err != nil {
+				return err
+			}
+			for _, dep := range definition.Dependencies {
+				*dependencies = mergeInheritedDependency(*dependencies, dep)
+			}
 		}
 		targetConstraint.Expression = definition
 	}
@@ -438,7 +517,7 @@ func transplantRowExpression(ctx context.Context, definition *model.ExpressionDe
 	options.SearchPath = slices.Clone(encoding.SearchPath)
 	options.Collation = encoding.Collation
 	options.DefaultCollation = encoding.DefaultCollation
-	options.Builtin = encoding.Builtin
+	options.Builtin = mergeFrozenBuiltin(encoding.Builtin, options.Builtin)
 	var targetLayout *model.TypeLayout
 	if purpose.hasTarget() {
 		targetLayout = &result

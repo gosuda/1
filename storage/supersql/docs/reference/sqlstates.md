@@ -17,7 +17,7 @@
 | 21000 | 21 | cardinality violation | 12 | internal/query/builtin/multirange_scalar.go:265 | model.Error Code field, sqlError call |
 | 22000 | 22 | data exception | 8 | internal/query/builtin/array_push.go:17 | sqlError call |
 | 22001 | 22 | data exception | 4 | internal/query/builtin/bit_string.go:183 | sqlError call |
-| 22003 | 22 | data exception | 117 | internal/controlplane/schema/identity.go:132 | bindError call, model.Error Code field, sqlError call |
+| 22003 | 22 | data exception | 118 | internal/controlplane/schema/identity.go:132 | bindError call, model.Error Code field, sqlError call |
 | 22004 | 22 | data exception | 26 | internal/query/builtin/aggregate_collection_scalar.go:89 | model.Error Code field, sqlError call |
 | 22005 | 22 | data exception | 2 | internal/query/procedural/execute.go:1644 | sqlError call |
 | 22007 | 22 | data exception | 4 | internal/query/builtin/interval_input.go:51 | sqlError call |
@@ -58,7 +58,7 @@
 | 22P04 | 22 | data exception | 12 | internal/query/copy/source.go:189 | sqlError call |
 | 22P05 | 22 | data exception | 3 | internal/query/builtin/json_string.go:124 | sqlError call |
 | 23502 | 23 | integrity constraint violation | 15 | internal/controlplane/schema/index_encoding.go:325 | bindError call, model.Error Code field, sqlError call |
-| 23503 | 23 | integrity constraint violation | 4 | internal/controlplane/schema/relational_policy.go:1035 | model.Error Code field |
+| 23503 | 23 | integrity constraint violation | 4 | internal/controlplane/schema/relational_policy.go:1048 | model.Error Code field |
 | 23505 | 23 | integrity constraint violation | 6 | internal/controlplane/schema/index_set.go:16 | model.Error Code field |
 | 23514 | 23 | integrity constraint violation | 10 | internal/dataplane/txn/row_normalizer.go:586 | model.Error Code field |
 | 25001 | 25 | invalid transaction state | 7 | connector.go:421 | model.Error Code field |
@@ -67,7 +67,7 @@
 | 25P02 | 25 | invalid transaction state | 4 | internal/dataplane/txn/transaction.go:89 | model.Error Code field |
 | 26000 | 26 | invalid SQL statement name | 2 | internal/query/session/named_commands.go:274 | model.Error Code field |
 | 28000 | 28 | invalid authorization specification | 4 | notify.go:178 | model.Error Code field |
-| 2BP01 | 2B | dependent privilege descriptors still exist | 30 | internal/controlplane/catalog/object_service.go:258 | bindError call, model.Error Code field |
+| 2BP01 | 2B | dependent privilege descriptors still exist | 30 | internal/controlplane/catalog/object_service.go:354 | bindError call, model.Error Code field |
 | 2D000 | 2D | invalid transaction termination | 1 | internal/query/procedural/compile.go:629 | sqlError call |
 | 2F005 | 2F | SQL routine exception | 1 | internal/query/procedural/execute.go:291 | sqlError call |
 | 34000 | 34 | invalid cursor name | 11 | internal/query/bind/scalar.go:145 | bindError call, model.Error Code field, sqlError call |
@@ -88,7 +88,7 @@
 | 42723 | 42 | syntax error or access rule violation | 5 | internal/query/bind/definition_declaration.go:1549 | bindError call |
 | 42725 | 42 | syntax error or access rule violation | 12 | internal/query/bind/aggregate_invocation.go:60 | bindError call, model.Error Code field, sqlError call |
 | 42803 | 42 | syntax error or access rule violation | 11 | internal/query/bind/aggregate_scope.go:56 | bindError call |
-| 42804 | 42 | syntax error or access rule violation | 414 | internal/controlplane/schema/index_encoding.go:362 | bindError call, model.Error Code field, sqlError call |
+| 42804 | 42 | syntax error or access rule violation | 420 | internal/controlplane/schema/index_encoding.go:362 | bindError call, model.Error Code field, sqlError call |
 | 42809 | 42 | syntax error or access rule violation | 93 | internal/query/bind/aggregate_order.go:202 | bindError call, model.Error Code field, sqlError call |
 | 42830 | 42 | syntax error or access rule violation | 5 | internal/query/bind/declaration_constraint.go:238 | bindError call |
 | 42846 | 42 | syntax error or access rule violation | 5 | internal/query/bind/record_coerce.go:11 | bindError call |
@@ -106,7 +106,7 @@
 | 42P10 | 42 | syntax error or access rule violation | 17 | internal/query/bind/aggregate_order.go:98 | bindError call |
 | 42P11 | 42 | syntax error or access rule violation | 2 | internal/query/session/cursor.go:194 | model.Error Code field |
 | 42P13 | 42 | syntax error or access rule violation | 51 | internal/query/bind/definition_declaration.go:1004 | bindError call, model.Error Code field, sqlError call |
-| 42P16 | 42 | syntax error or access rule violation | 32 | internal/query/bind/constraint_rename.go:121 | bindError call, model.Error Code field |
+| 42P16 | 42 | syntax error or access rule violation | 33 | internal/query/bind/constraint_rename.go:121 | bindError call, model.Error Code field |
 | 42P17 | 42 | syntax error or access rule violation | 42 | internal/query/bind/definition_declaration.go:809 | bindError call, model.Error Code field |
 | 42P18 | 42 | syntax error or access rule violation | 4 | internal/query/bind/array.go:50 | bindError call, sqlError call |
 | 42P19 | 42 | syntax error or access rule violation | 3 | internal/query/bind/select_recursive.go:21 | bindError call |
@@ -116,10 +116,10 @@
 | 44000 | 44 | with check option violation | 1 | internal/query/exec/modify/view.go:129 | model.Error Code field |
 | 53200 | 53 | insufficient resources | 24 | internal/controlplane/schema/jobs.go:59 | model.Error Code field |
 | 53300 | 53 | insufficient resources | 3 | internal/dataplane/txn/locks.go:25 | model.Error Code field |
-| 54000 | 54 | program limit exceeded | 501 | internal/controlplane/catalog/object_service.go:237 | bindError call, model.Error Code field, sqlError call |
+| 54000 | 54 | program limit exceeded | 503 | internal/controlplane/catalog/object_service.go:246 | bindError call, model.Error Code field, sqlError call |
 | 54001 | 54 | program limit exceeded | 23 | internal/query/bind/view_mutation.go:240 | bindError call, sqlError call |
 | 54023 | 54 | program limit exceeded | 3 | internal/query/bind/aggregate_order.go:14 | bindError call |
-| 55000 | 55 | object not in prerequisite state | 187 | bootstrap.go:87 | bindError call, model.Error Code field, sqlError call |
+| 55000 | 55 | object not in prerequisite state | 188 | bootstrap.go:87 | bindError call, model.Error Code field, sqlError call |
 | 55006 | 55 | object not in prerequisite state | 3 | internal/controlplane/schema/index_scheduler.go:27 | model.Error Code field |
 | 55P03 | 55 | object not in prerequisite state | 4 | internal/dataplane/txn/locks.go:28 | model.Error Code field |
 | 55P04 | 55 | object not in prerequisite state | 1 | internal/query/builtin/declared_type.go:742 | model.Error Code field |
@@ -165,7 +165,7 @@ None.
 | internal/query/bind/object_declaration.go:880 | model.Error Code field | `diagnostic.Code` |
 | internal/query/bind/routine_lifecycle.go:180 | model.Error Code field | `diagnostic.Code` |
 | internal/query/bind/text_search_lifecycle.go:90 | model.Error Code field | `diagnostic.Code` |
-| internal/controlplane/schema/relational_policy.go:891 | model.Error Code field | `e.code` |
+| internal/controlplane/schema/relational_policy.go:904 | model.Error Code field | `e.code` |
 | internal/dataplane/txn/transaction.go:108 | model.Error Code field | `errTransactionCoverage.Code` |
 | internal/controlplane/schema/index_runner_steps.go:362 | model.Error Code field | `job.ErrorCode` |
 | internal/controlplane/schema/index_runner_steps.go:365 | model.Error Code field | `job.ErrorCode` |

@@ -55,7 +55,7 @@ func (transactions *Transactions) runCreateIndex(ctx context.Context, statement 
 		options.Binding.Bind.CurrentRole = transactions.settings.CurrentRole()
 		options.Binding.Bind.SessionUser = transactions.settings.SessionUser()
 		options.Binding.Owner = transactions.settings.Principal().OID()
-		options.Binding.Bind.Builtin = transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation)
+		options.Binding.Bind.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(options.Binding.Bind.Collation, options.Binding.Bind.DefaultCollation), options.Binding.Bind.Builtin)
 		options.Binding.Bind.Temporal = transactions.temporal
 		options.Binding.Identities = sequenceIdentityAllocator{jobs: transactions.sequences.config.Identities, transaction: transactions.transaction}
 		options.Binding.Encoder = transactions.options.KeyEncoder
@@ -82,11 +82,11 @@ func (transactions *Transactions) runCreateIndex(ctx context.Context, statement 
 			temporary := objectCommandTemporary(ctx, hierarchy, options.Binding.Descriptors)
 			if temporary {
 				transactions.named.temporaryOptions = &options
-				droppedTemp, err := transactions.named.applyTemporaryCommand(ctx, hierarchy, options.Binding.Descriptors)
+				droppedTemp, updatedTemp, err := transactions.named.applyTemporaryCommand(ctx, hierarchy, options.Binding.Descriptors)
 				if err != nil {
 					return err
 				}
-				if err := transactions.stageTemporaryObjectCommand(ctx, hierarchy, droppedTemp, options); err != nil {
+				if err := transactions.stageTemporaryObjectCommand(ctx, hierarchy, droppedTemp, updatedTemp, options); err != nil {
 					return err
 				}
 			} else {
@@ -102,7 +102,7 @@ func (transactions *Transactions) runCreateIndex(ctx context.Context, statement 
 				if environment.Query == nil || invocation.Execution.Catalog == nil {
 					return errors.Join(errPreparedInvocation, rejectPreparedEnvironment(*environment, nil))
 				}
-				environment.Builtin = transactions.settings.BuiltinOptions(environment.Builtin.Collation, environment.Builtin.DefaultCollation)
+				environment.Builtin = mergeSessionBuiltin(transactions.settings.BuiltinOptions(environment.Builtin.Collation, environment.Builtin.DefaultCollation), environment.Builtin)
 				resources := transactions.settings.Resources()
 				if err := environment.Query.Constrain(resources.EffectiveWorkMemoryBytes, resources.EffectiveTempFileBytes); err != nil {
 					return rejectPreparedEnvironment(*environment, err)
@@ -151,7 +151,11 @@ func (transactions *Transactions) runCreateIndex(ctx context.Context, statement 
 }
 
 func (transactions *Transactions) bindCreateIndexTransactional(ctx context.Context, statement *zpgparse.IndexStmt, options ObjectCommandOptions) (*bind.BoundSchemaDDL, error) {
-	view, err := transactions.transaction.ReadView(ctx, options.Dependencies)
+	dependencies := slicesCloneReadDependencies(options.Dependencies)
+	if transactions.typeRuntime != nil {
+		dependencies = append(catalogLayoutDependencies(transactions.sequences.config.Catalog), dependencies...)
+	}
+	view, err := transactions.transaction.ReadView(ctx, dependencies)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +169,12 @@ func (transactions *Transactions) bindCreateIndexTransactional(ctx context.Conte
 	if err := transactions.activateDeclaredTypes(ctx, snapshot, options.Binding.Bind.Builtin); err != nil {
 		return nil, errors.Join(err, snapshot.Close(), view.Close())
 	}
-	compiler, err := NewIndexExpressionCompiler(snapshot, options.Indexes)
+	if transactions.statementTypes != nil {
+		options.Binding.Bind.Builtin.Types = transactions.statementTypes
+	}
+	indexes := options.Indexes
+	indexes.Builtin = mergeSessionBuiltin(options.Binding.Bind.Builtin, options.Indexes.Builtin)
+	compiler, err := NewIndexExpressionCompiler(snapshot, indexes)
 	if err == nil {
 		var bound *bind.BoundSchemaDDL
 		bound, err = bind.BindCreateIndexTransactional(ctx, statement, snapshot, options.Binding, compiler)

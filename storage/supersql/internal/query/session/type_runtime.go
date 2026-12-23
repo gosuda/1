@@ -13,6 +13,7 @@ import (
 	"gosuda.org/supersql/internal/model"
 	"gosuda.org/supersql/internal/query/bind"
 	"gosuda.org/supersql/internal/query/builtin"
+	"gosuda.org/supersql/internal/query/catalogrel"
 	"gosuda.org/supersql/internal/query/exec/expr"
 	"gosuda.org/supersql/internal/query/procedural"
 )
@@ -53,6 +54,16 @@ func (transactions *Transactions) KeyEncoder() storage.KeyEncoder {
 		return nil
 	}
 	return transactions.options.KeyEncoder
+}
+
+// SetInformationSchema updates the embedded session's information_schema
+// resolvers once the native catalog has been loaded during Open.
+func (transactions *Transactions) SetInformationSchema(registry *catalogrel.Registry) {
+	if transactions == nil || transactions.typeRuntime == nil || registry == nil {
+		return
+	}
+	transactions.typeRuntime.Expressions.Builtin.InformationSchemaFunctions = registry
+	transactions.typeRuntime.Expressions.Builtin.InformationSchemaTypes = registry
 }
 
 // activateDeclaredTypes pins declared-type resolution for the statement to its
@@ -468,7 +479,7 @@ func (c *declaredTypeCompiler) CompileDomainCheck(ctx context.Context, types bui
 	if err != nil {
 		return nil, err
 	}
-	binding, err := bind.BindDomainCheck(ctx, constraint.Expression, domain.ID(), constraint.ID, base, c.snapshot, options.Binding)
+	binding, err := bind.BindDomainCheck(ctx, constraint.Expression, domain.ID(), constraint.ID, base, c.snapshot, options.Binding, options.Builtin)
 	if err != nil {
 		return nil, err
 	}

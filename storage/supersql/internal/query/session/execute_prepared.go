@@ -18,6 +18,7 @@ import (
 	"gosuda.org/supersql/internal/model"
 	"gosuda.org/supersql/internal/query/bind"
 	"gosuda.org/supersql/internal/query/builtin"
+	"gosuda.org/supersql/internal/query/catalogrel"
 	qcopy "gosuda.org/supersql/internal/query/copy"
 	"gosuda.org/supersql/internal/query/exec"
 	"gosuda.org/supersql/internal/query/exec/expr"
@@ -570,6 +571,21 @@ func isCatalogLookupTypeID(id model.TypeID) bool {
 	}
 }
 
+func typeLayoutCatalogLookupNeeds(layout model.TypeLayout) (needsDiscovery bool, needsLayout bool) {
+	if layout.Type.ID == 3614 || layout.Type.ID == 3615 {
+		needsDiscovery = true
+		needsLayout = true
+	} else if isCatalogLookupTypeID(layout.Type.ID) {
+		needsLayout = true
+	}
+	for _, child := range layout.Children {
+		childDiscovery, childLayout := typeLayoutCatalogLookupNeeds(child)
+		needsDiscovery = needsDiscovery || childDiscovery
+		needsLayout = needsLayout || childLayout
+	}
+	return needsDiscovery, needsLayout
+}
+
 func boundStaticCatalogNeeds(bound *bind.BoundStatement) (needsDiscovery bool, needsLayout bool, writes bool) {
 	if bound == nil || bound.ProcedureCall() || bound.Command() != nil {
 		return true, true, false
@@ -603,6 +619,11 @@ func boundStaticCatalogNeeds(bound *bind.BoundStatement) (needsDiscovery bool, n
 		} else if isCatalogLookupTypeID(typ.ID) {
 			needsLayout = true
 		}
+	}
+	for _, param := range bound.Parameters() {
+		paramDiscovery, paramLayout := typeLayoutCatalogLookupNeeds(param)
+		needsDiscovery = needsDiscovery || paramDiscovery
+		needsLayout = needsLayout || paramLayout
 	}
 	for id := ir.ScalarID(1); uint32(id) <= graph.ScalarCount(); id++ {
 		sc, ok := graph.Scalar(id)
@@ -662,7 +683,7 @@ func boundDependenciesNeedCatalogDiscovery(ctx context.Context, store *catalog.S
 				if len(spec.Table.Triggers) != 0 {
 					return true, nil
 				}
-				if writes && (spec.Table.PartitionStrategy != 0 || spec.Table.InheritanceChildren != 0) {
+				if writes && (spec.Table.PartitionStrategy != 0 || spec.Table.InheritanceChildren != 0 || len(spec.Table.Parents) != 0) {
 					return true, nil
 				}
 			}
@@ -807,24 +828,35 @@ func runPreparedStatement(ctx context.Context, owner *Transactions, transaction 
 		execution.prepared, execution.bind, execution.prepareBound = prepared, nil, nil
 	} else {
 		var writes bool
-		if options.Routines != nil && !plainExplain && prepared != nil && prepared.bound != nil {
+		addedLayout := false
+		if options.Routines != nil && prepared != nil && prepared.bound != nil {
 			staticDiscovery, needsLayout, boundWrites := boundStaticCatalogNeeds(prepared.bound)
 			writes = boundWrites
-			if staticDiscovery {
-				needsDiscovery = true
-			}
-			if needsDiscovery {
-				widened, discoveryErr := widenCatalogDiscoveryDependencies(ctx, transaction, options.Catalog, owner.catalogDiscovery(), options.Dependencies, environment.Limits.MetadataBytes)
-				if discoveryErr != nil {
-					return 0, discoveryErr
+			if !plainExplain {
+				if staticDiscovery {
+					needsDiscovery = true
 				}
-				options.Dependencies = widened
-			} else if needsLayout || (options.TypeRuntime != nil && prepared.builtins.Types == nil) {
+				if needsDiscovery {
+					widened, discoveryErr := widenCatalogDiscoveryDependencies(ctx, transaction, options.Catalog, owner.catalogDiscovery(), options.Dependencies, environment.Limits.MetadataBytes)
+					if discoveryErr != nil {
+						return 0, discoveryErr
+					}
+					options.Dependencies = widened
+					addedLayout = true
+				} else if needsLayout || (options.TypeRuntime != nil && prepared.builtins.Types == nil) {
+					options.Dependencies = append(slices.Clone(options.Dependencies), catalogLayoutDependencies(options.Catalog)...)
+					addedLayout = true
+				}
+			} else if needsLayout && len(environment.Parameters) != 0 {
 				options.Dependencies = append(slices.Clone(options.Dependencies), catalogLayoutDependencies(options.Catalog)...)
+				addedLayout = true
 			}
 		}
+		if !addedLayout && options.Catalog != nil && prepared != nil && prepared.bound != nil && len(environment.Parameters) != 0 && parametersNeedTextCoercion(prepared.bound, environment.Parameters) {
+			options.Dependencies = append(slices.Clone(options.Dependencies), catalogLayoutDependencies(options.Catalog)...)
+		}
 		if plainExplain {
-			view, err = transaction.ReadView(ctx, options.Dependencies)
+			view, err = openPreparedExplainReadView(ctx, transaction, execution, options)
 		} else {
 			view, err = openPreparedReadView(ctx, transaction, execution, options)
 		}
@@ -870,7 +902,38 @@ func runPreparedStatement(ctx context.Context, owner *Transactions, transaction 
 	environment.Builtin.InformationSchemaFunctions = prepared.builtins.InformationSchemaFunctions
 	environment.Builtin.InformationSchemaTypes = prepared.builtins.InformationSchemaTypes
 	if len(environment.Parameters) != 0 {
-		reconciled, paramErr := reconcileBoundParameters(ctx, prepared.bound, environment.Parameters, environment.Builtin, environment.Limits, environment.TextSearch)
+		paramRelations := environment.Relations
+		var closeParamSnap func() error
+		if paramRelations == nil && options.Catalog != nil && parametersNeedTextCoercion(prepared.bound, environment.Parameters) {
+			paramSnap, snapErr := options.Catalog.TransactionSnapshot(view, catalog.BorrowReader)
+			if snapErr != nil {
+				return 0, snapErr
+			}
+			closeParamSnap = paramSnap.Close
+			if overlayErr := addTemporaryOverlay(paramSnap, &owner.named); overlayErr != nil {
+				return 0, errors.Join(overlayErr, closeParamSnap())
+			}
+			var catalogRelations *catalogrel.Registry
+			var pathBytes uint64 = 4096
+			if options.Routines != nil {
+				catalogRelations = options.Routines.Capabilities.CatalogRelations
+				if options.Routines.Capabilities.PathBytes != 0 {
+					pathBytes = options.Routines.Capabilities.PathBytes
+				}
+			}
+			if catalogRelations == nil {
+				catalogRelations, _ = environment.Builtin.InformationSchemaTypes.(*catalogrel.Registry)
+			}
+			var relErr error
+			paramRelations, relErr = NewRelationRuntime(paramSnap, catalogRelations, owner.searchPath(), pathBytes)
+			if relErr != nil {
+				return 0, errors.Join(relErr, closeParamSnap())
+			}
+		}
+		reconciled, paramErr := reconcileBoundParameters(ctx, prepared.bound, environment.Parameters, environment.Builtin, environment.Limits, environment.TextSearch, paramRelations)
+		if closeParamSnap != nil {
+			paramErr = errors.Join(paramErr, closeParamSnap())
+		}
 		if paramErr != nil {
 			return 0, paramErr
 		}
@@ -1060,10 +1123,36 @@ func validatePreparedDependencies(ctx context.Context, prepared *Prepared, store
 	return validatePreparedIndexes(ctx, prepared, snapshot)
 }
 
+func parametersNeedTextCoercion(bound *bind.BoundStatement, parameters []expr.ParameterValue) bool {
+	if bound == nil || len(parameters) == 0 {
+		return false
+	}
+	declared := bound.Parameters()
+	for _, parameter := range parameters {
+		if parameter.Number == 0 || uint64(parameter.Number) > uint64(len(declared)) {
+			continue
+		}
+		if !parameter.Value.IsNull && parameter.Value.Type == model.TypeString && declared[parameter.Number-1].Type.Storage != model.TypeString {
+			return true
+		}
+	}
+	return false
+}
+
+func parameterRelationsForSnapshot(snapshot RelationCatalog, catalogRelations *catalogrel.Registry, searchPath []string, fallback model.RelationRuntime, pathBytes uint64) (model.RelationRuntime, error) {
+	if fallback != nil || historicalNil(snapshot) {
+		return fallback, nil
+	}
+	if pathBytes == 0 {
+		pathBytes = 4096
+	}
+	return NewRelationRuntime(snapshot, catalogRelations, searchPath, pathBytes)
+}
+
 // reconcileBoundParameters aligns caller-supplied parameter values with the
 // bound statement's authoritative parameter layouts: NULLs adopt the bound
 // storage tag and text-format values are coerced through the type's input codec.
-func reconcileBoundParameters(ctx context.Context, bound *bind.BoundStatement, parameters []expr.ParameterValue, builtins builtin.ResolveOptions, limits exec.Limits, textSearch model.TextSearchRuntime) ([]expr.ParameterValue, error) {
+func reconcileBoundParameters(ctx context.Context, bound *bind.BoundStatement, parameters []expr.ParameterValue, builtins builtin.ResolveOptions, limits exec.Limits, textSearch model.TextSearchRuntime, relations model.RelationRuntime) ([]expr.ParameterValue, error) {
 	if bound == nil || len(parameters) == 0 {
 		return nil, nil
 	}
@@ -1092,7 +1181,7 @@ func reconcileBoundParameters(ctx context.Context, bound *bind.BoundStatement, p
 				return nil, coerceErr
 			}
 			output := min(limits.Expressions.MaxOutputBytes, uint64(math.MaxInt64))
-			budget := builtin.CallBudget{MemoryBytes: limits.Expressions.MaxStateBytes, OutputBytes: int64(output), TextSearch: textSearch}
+			budget := builtin.CallBudget{MemoryBytes: limits.Expressions.MaxStateBytes, OutputBytes: int64(output), TextSearch: textSearch, Relations: relations}
 			if value, coerceErr = codec.Input(ctx, []model.Value{value}, budget); coerceErr != nil {
 				return nil, coerceErr
 			}

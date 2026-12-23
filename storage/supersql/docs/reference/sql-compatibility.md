@@ -684,8 +684,8 @@ No resolved catalog objects.
 | internal/query/bind/copy.go:209 | `COPY query must have a RETURNING clause` |
 | internal/query/bind/copy.go:213 | `COPY query must have a RETURNING clause` |
 | internal/query/bind/copy.go:217 | `COPY query must have a RETURNING clause` |
-| internal/query/bind/declaration.go:1045 | `cross-database reference is not supported` |
-| internal/query/bind/declaration.go:1176 | `constraint enforceability is only supported for CHECK and FOREIGN KEY constraints` |
+| internal/query/bind/declaration.go:1082 | `cross-database reference is not supported` |
+| internal/query/bind/declaration.go:1213 | `constraint enforceability is only supported for CHECK and FOREIGN KEY constraints` |
 | internal/query/bind/declaration_constraint.go:27 | `CHECK and NOT NULL constraints cannot be DEFERRABLE` |
 | internal/query/bind/declaration_constraint.go:30 | `NOT NULL constraint does not support NOT VALID` |
 | internal/query/bind/declaration_constraint.go:34 | `constraint does not support NOT VALID` |
@@ -713,14 +713,14 @@ No resolved catalog objects.
 | internal/query/bind/index.go:162 | `access method "gin" does not support ordering options` |
 | internal/query/bind/index.go:165 | `access method "gin" does not support explicit collations` |
 | internal/query/bind/index.go:72 | `cross-database reference is not supported` |
-| internal/query/bind/index_expression.go:345 | `domain CHECK type identity changed` |
-| internal/query/bind/index_expression.go:348 | `row expression relation identity changed` |
-| internal/query/bind/index_expression.go:402 | `index expression dependency resolution changed` |
-| internal/query/bind/index_expression.go:406 | `index expression dependency resolution changed` |
-| internal/query/bind/index_expression.go:414 | `index expression semantic resolution changed` |
-| internal/query/bind/index_expression.go:631 | `domain CHECK type identity changed` |
-| internal/query/bind/index_expression.go:636 | `row expression relation identity changed` |
-| internal/query/bind/index_expression.go:681 | `index expression column type dependency changed` |
+| internal/query/bind/index_expression.go:365 | `domain CHECK type identity changed` |
+| internal/query/bind/index_expression.go:368 | `row expression relation identity changed` |
+| internal/query/bind/index_expression.go:422 | `index expression dependency resolution changed` |
+| internal/query/bind/index_expression.go:426 | `index expression dependency resolution changed` |
+| internal/query/bind/index_expression.go:434 | `index expression semantic resolution changed` |
+| internal/query/bind/index_expression.go:652 | `domain CHECK type identity changed` |
+| internal/query/bind/index_expression.go:657 | `row expression relation identity changed` |
+| internal/query/bind/index_expression.go:702 | `index expression column type dependency changed` |
 | internal/query/bind/index_expression_encoding.go:82 | `index expression uses a different timezone data revision` |
 | internal/query/bind/indirection.go:14 | `row expansion via * is not supported here` |
 | internal/query/bind/native_rows.go:290 | `could not determine row type for set-returning function` |
@@ -731,7 +731,7 @@ No resolved catalog objects.
 | internal/query/bind/ordinary_reindex.go:227 | `REINDEX INDEX CONCURRENTLY cannot rebuild an exclusion constraint index` |
 | internal/query/bind/partition_alter.go:174 | `attached hierarchy mixes declarative partitioning and ordinary inheritance` |
 | internal/query/bind/partition_alter.go:185 | `attached hierarchy mixes declarative partitioning and ordinary inheritance` |
-| internal/query/bind/partition_alter.go:675 | `CONCURRENTLY requires DETACH PARTITION` |
+| internal/query/bind/partition_alter.go:693 | `CONCURRENTLY requires DETACH PARTITION` |
 | internal/query/bind/partition_declaration.go:115 | `HASH partitioning does not support a default partition` |
 | internal/query/bind/partition_declaration.go:361 | `unique constraint on partitioned table must include all partitioning columns` |
 | internal/query/bind/partition_declaration.go:38 | `LIST partitioning requires exactly one key` |
@@ -762,7 +762,7 @@ No resolved catalog objects.
 | internal/query/bind/schema_constraint_ddl.go:26 | `model.Error{Code: "0A000"}` |
 | internal/query/bind/schema_constraint_ddl.go:693 | `constraint type is not deferrable` |
 | internal/query/bind/schema_constraint_ddl.go:702 | `constraint enforceability cannot be altered` |
-| internal/query/bind/schema_ddl.go:1918 | `cannot drop a partitioned index concurrently` |
+| internal/query/bind/schema_ddl.go:1979 | `cannot drop a partitioned index concurrently` |
 | internal/query/bind/select.go:252 | `row locking is not allowed with aggregate or window queries` |
 | internal/query/bind/select.go:361 | `row locking is not allowed with set-returning targets` |
 | internal/query/bind/select.go:41 | `row locking is not allowed with this query form` |
@@ -784,10 +784,10 @@ No resolved catalog objects.
 | internal/query/bind/text_search_declaration.go:714 | `model.Error{Code: "0A000"}` |
 | internal/query/bind/text_search_declaration.go:834 | `unsupported ALTER TEXT SEARCH CONFIGURATION action` |
 | internal/query/bind/trigger.go:498 | `trigger WHEN condition cannot contain a subquery` |
-| internal/query/bind/type_declaration.go:1209 | `NOT VALID NOT NULL domain constraints are not supported` |
-| internal/query/bind/type_declaration.go:1381 | `serial is not valid for a composite attribute` |
-| internal/query/bind/type_declaration.go:1418 | `serial is not valid for a composite attribute` |
-| internal/query/bind/type_declaration.go:1430 | `unsupported ALTER TYPE attribute command` |
+| internal/query/bind/type_declaration.go:1211 | `NOT VALID NOT NULL domain constraints are not supported` |
+| internal/query/bind/type_declaration.go:1383 | `serial is not valid for a composite attribute` |
+| internal/query/bind/type_declaration.go:1420 | `serial is not valid for a composite attribute` |
+| internal/query/bind/type_declaration.go:1432 | `unsupported ALTER TYPE attribute command` |
 | internal/query/bind/type_declaration.go:266 | `only shell CREATE TYPE declarations are supported` |
 | internal/query/bind/type_declaration.go:376 | `serial is not valid for a composite attribute` |
 | internal/query/bind/type_declaration.go:584 | `domain constraints cannot be DEFERRABLE` |
@@ -812,7 +812,7 @@ No resolved catalog objects.
 | internal/query/session/cursor.go:965 | `model.Error{Code: "0A000"}` |
 | internal/query/session/cursor.go:971 | `model.Error{Code: "0A000"}` |
 | internal/query/session/cursor.go:977 | `model.Error{Code: "0A000"}` |
-| internal/query/session/execute_prepared.go:32 | `model.Error{Code: "0A000"}` |
+| internal/query/session/execute_prepared.go:33 | `model.Error{Code: "0A000"}` |
 | internal/query/session/named_execute.go:349 | `model.Error{Code: "0A000"}` |
 | internal/query/session/prepare.go:111 | `model.Error{Code: "0A000"}` |
 | internal/query/session/prepare.go:113 | `model.Error{Code: "0A000"}` |
