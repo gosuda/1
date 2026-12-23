@@ -18,7 +18,7 @@ use (
 	./net/ivnp
 	./net/portal-tunnel
 	./net/portalite
-	./storage/supersql
+	./storage/ceriumsql
 	./web/flats-md
 	./web/gosuda
 	./web/securl

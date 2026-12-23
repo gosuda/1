@@ -18,7 +18,7 @@ PILOT_REPOS = [
     ("randflake", "crypto/randflake", "gosuda/randflake", False),
     ("jimin", "ai/jimin", "gosuda/jimin", False),
     ("telemetry.gosuda.org", "web/telemetry", "gosuda/telemetry.gosuda.org", False),
-    ("supersql", "storage/supersql", "gosuda/supersql", False),
+    ("ceriumsql", "storage/ceriumsql", "gosuda/ceriumsql", False),
     ("zeroproxy", "net/zeroproxy", "gosuda/zeroproxy", False),
     ("chromenet", "net/chromenet", "gosuda/chromenet", False),
 ]
