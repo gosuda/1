@@ -528,14 +528,18 @@ class PipeUpload : public net::UploadDataStream {
     offset_ = 0;
     if (chunk_.empty()) {
       if (eof) {
-        MarkFinal();
         if (pending_buf_) {
+          MarkFinal();
           pending_buf_ = nullptr;
           pending_len_ = 0;
           core_->CompleteWrite(epoch_, net::OK);
           OnReadCompleted(0);
           return;
         }
+        // IsEOF before a read makes the HTTP/2 sender skip the empty terminal DATA frame.
+        // Defer finality until ReadInternal can complete that read with zero bytes.
+        pending_empty_eof_ = true;
+        return;
       }
       core_->CompleteWrite(epoch_, net::OK);
       return;
