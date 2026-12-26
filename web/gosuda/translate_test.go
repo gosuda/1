@@ -340,3 +340,189 @@ func TestFormatLLMsTxtAndFooterLinks(t *testing.T) {
 	}
 }
 
+func TestLanguageReductionAndLegacyPruning(t *testing.T) {
+	if len(types.SupportedLanguages) != 11 {
+		t.Fatalf("expected 11 active SupportedLanguages, got %d: %v", len(types.SupportedLanguages), types.SupportedLanguages)
+	}
+	if len(types.LegacyLanguages) != 12 {
+		t.Fatalf("expected 12 LegacyLanguages, got %d: %v", len(types.LegacyLanguages), types.LegacyLanguages)
+	}
+	if len(types.AllLanguages()) != 23 {
+		t.Fatalf("expected 23 AllLanguages, got %d", len(types.AllLanguages()))
+	}
+
+	tmpDir := t.TempDir()
+	postFile := "root/blog/sample.md"
+	mainDoc := &types.Document{
+		Type:     types.DocumentTypeMarkdown,
+		Markdown: "---\nid: sample\ntitle: Sample\nlanguage: en\n---\n\nHello\n",
+		Metadata: types.Metadata{ID: "sample", Title: "Sample", Language: "en"},
+	}
+	koDoc := &types.Document{
+		Type:     types.DocumentTypeMarkdown,
+		Markdown: "---\nid: sample\ntitle: 샘플\nlanguage: ko\n---\n\n안녕하세요\n",
+		Metadata: types.Metadata{ID: "sample", Title: "샘플", Language: "ko"},
+	}
+	nlDoc := &types.Document{
+		Type:     types.DocumentTypeMarkdown,
+		Markdown: "---\nid: sample\ntitle: Voorbeeld\nlanguage: nl\n---\n\nHallo\n",
+		Metadata: types.Metadata{ID: "sample", Title: "Voorbeeld", Language: "nl"},
+	}
+
+	post := &types.Post{
+		ID:       "sample",
+		FilePath: postFile,
+		Main:     mainDoc,
+		Translated: map[string]*types.Document{
+			"en": mainDoc,
+			"ko": koDoc,
+			"nl": nlDoc,
+		},
+	}
+	ds := &DataStore{Posts: map[string]*types.Post{"sample": post}}
+
+	exported, err := exportTranslationsToDir(ds, tmpDir)
+	if err != nil {
+		t.Fatalf("exportTranslationsToDir: %v", err)
+	}
+	if exported != 2 {
+		t.Fatalf("expected 2 exported non-main translations, got %d", exported)
+	}
+
+	// Verify one-way sync: manual edit on disk overrides DB.
+	koPath := translationFilePath(tmpDir, postFile, "ko")
+	editedKo := "---\nid: sample\ntitle: 수동 샘플\nlanguage: ko\n---\n\n수동 번역 본문\n"
+	if err := os.WriteFile(koPath, []byte(editedKo), 0644); err != nil {
+		t.Fatalf("write edited ko: %v", err)
+	}
+	updated, err := syncTranslationsFromDir(ds, tmpDir)
+	if err != nil {
+		t.Fatalf("syncTranslationsFromDir: %v", err)
+	}
+	if updated != 1 {
+		t.Fatalf("expected 1 updated translation from disk, got %d", updated)
+	}
+	if post.Translated["ko"].Metadata.Title != "수동 샘플" {
+		t.Errorf("expected manual title from disk, got %q", post.Translated["ko"].Metadata.Title)
+	}
+
+	// Verify legacy pruning removes legacy translations from memory and disk, keeping active & main.
+	nlPath := translationFilePath(tmpDir, postFile, "nl")
+	if _, err := os.Stat(nlPath); err != nil {
+		t.Fatalf("expected nl file to exist before prune: %v", err)
+	}
+	removed := pruneLegacyTranslations(tmpDir, post)
+	if removed != 1 {
+		t.Fatalf("expected 1 legacy translation removed, got %d", removed)
+	}
+	if _, ok := post.Translated["nl"]; ok {
+		t.Error("expected nl translation to be deleted from memory")
+	}
+	if _, err := os.Stat(nlPath); !os.IsNotExist(err) {
+		t.Error("expected nl raw file to be deleted from disk")
+	}
+	if _, ok := post.Translated["ko"]; !ok {
+		t.Error("expected active ko translation to be preserved")
+	}
+	if _, ok := post.Translated["en"]; !ok {
+		t.Error("expected main en translation to be preserved")
+	}
+}
+
+func TestProcessRootMarkdownFilesFailsFast(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "bad.md")
+	content := "---\ntitle: \"unterminated\n---\n\nbody\n"
+	if err := os.WriteFile(bad, []byte(content), 0644); err != nil {
+		t.Fatalf("write malformed post: %v", err)
+	}
+	gc := &GenerationContext{
+		DataStore: &DataStore{Posts: map[string]*types.Post{}},
+		UsedPosts: map[string]struct{}{},
+		PathMap:   map[string]string{},
+	}
+	if err := processRootMarkdownFiles(gc, []string{bad}); err == nil {
+		t.Fatal("expected an error for malformed markdown, got nil")
+	}
+}
+
+func TestDocumentHashIgnoresGeneratedMarkdownHTML(t *testing.T) {
+	meta := types.Metadata{
+		ID:          "doc-html-test",
+		Title:       "Hash Test",
+		Description: "desc",
+		Language:    "en",
+		Date:        time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Path:        "/blog/posts/hash-test",
+	}
+	mdOld := &types.Document{
+		Type:     types.DocumentTypeMarkdown,
+		Markdown: "---\nid: doc-html-test\n---\n\n```go\nfmt.Println(1)\n```\n",
+		HTML:     "<pre><code>old highlight</code></pre>",
+		Metadata: meta,
+	}
+	mdNew := &types.Document{
+		Type:     types.DocumentTypeMarkdown,
+		Markdown: mdOld.Markdown,
+		HTML:     "<pre><code class=\"chroma\">new highlight</code></pre>",
+		Metadata: meta,
+	}
+	mdEdited := &types.Document{
+		Type:     types.DocumentTypeMarkdown,
+		Markdown: "---\nid: doc-html-test\n---\n\n```go\nfmt.Println(2)\n```\n",
+		HTML:     mdOld.HTML,
+		Metadata: meta,
+	}
+
+	if mdOld.Hash() != mdNew.Hash() {
+		t.Fatalf("markdown Document.Hash() changed when only generated HTML changed: %s != %s", mdOld.Hash(), mdNew.Hash())
+	}
+	if mdOld.Hash() == mdEdited.Hash() {
+		t.Fatal("markdown Document.Hash() did not change when Markdown content changed")
+	}
+
+	htmlA := &types.Document{Type: types.DocumentTypeHTML, HTML: "<p>a</p>", Metadata: meta}
+	htmlB := &types.Document{Type: types.DocumentTypeHTML, HTML: "<p>b</p>", Metadata: meta}
+	if htmlA.Hash() == htmlB.Hash() {
+		t.Fatal("raw HTML Document.Hash() should change when HTML content changes")
+	}
+
+	// Legacy post stored with old HTML-inclusive hash should match regenerated HTML without retranslation,
+	// while still detecting real Markdown edits and rejecting unrelated stale hashes.
+	legacyPost := &types.Post{
+		ID:        meta.ID,
+		Hash:      mdOld.LegacyHash(),
+		Main:      mdOld,
+		UpdatedAt: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC),
+	}
+	if !legacyPost.MatchesDocument(mdNew) {
+		t.Fatal("legacy post should match unchanged markdown even when rendered HTML changed")
+	}
+	if legacyPost.MatchesDocument(mdEdited) {
+		t.Fatal("legacy post should not match when markdown content changed")
+	}
+	stalePost := &types.Post{ID: meta.ID, Hash: "stale-hash", Main: mdOld}
+	if stalePost.MatchesDocument(mdNew) {
+		t.Fatal("post with mismatched hash should not match")
+	}
+
+	// updatePostAndTranslate should migrate legacy hash in place without bumping UpdatedAt.
+	origUpdatedAt := legacyPost.UpdatedAt
+	gc := &GenerationContext{
+		DataStore: &DataStore{Posts: map[string]*types.Post{meta.ID: legacyPost}},
+		UsedPosts: map[string]struct{}{},
+		PathMap:   map[string]string{},
+	}
+	if err := updatePostAndTranslate(gc, mdNew, "root/blog/hash-test.md"); err != nil {
+		t.Fatalf("updatePostAndTranslate: %v", err)
+	}
+	if legacyPost.Hash != mdNew.Hash() {
+		t.Fatalf("expected post.Hash to migrate to %s, got %s", mdNew.Hash(), legacyPost.Hash)
+	}
+	if !legacyPost.UpdatedAt.Equal(origUpdatedAt) {
+		t.Fatalf("expected UpdatedAt to stay unchanged (%v), got %v", origUpdatedAt, legacyPost.UpdatedAt)
+	}
+	if legacyPost.Main.HTML != mdNew.HTML {
+		t.Fatal("expected post.Main.HTML to be refreshed with newly rendered HTML")
+	}
+}

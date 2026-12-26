@@ -60,6 +60,7 @@ func collectPostTranslationLangs(post *types.Post, retranslate bool, ignoreLangs
 				langs = append(langs, lang)
 			}
 		}
+		pruneLegacyTranslations(translationsDir, post)
 	}
 
 	return langs
@@ -245,6 +246,10 @@ func translateLang(ctx context.Context, post *types.Post, lang types.Lang) error
 	post.Translated[string(lang)] = doc
 	postTranslatedMu.Unlock()
 
+	if err := writeTranslationFile(translationsDir, post.FilePath, lang, newDocument); err != nil {
+		log.Warn().Err(err).Str("path", post.FilePath).Str("lang", string(lang)).Msg("failed to persist translated raw file")
+	}
+
 	return nil
 }
 
@@ -337,7 +342,7 @@ func checkRetranslateTargets(ds *DataStore, dir string) ([]RetranslateTarget, er
 			continue
 		}
 
-		if post.Hash != doc.Hash() {
+		if !post.MatchesDocument(doc) {
 			targets = append(targets, RetranslateTarget{
 				Path:   path,
 				ID:     doc.Metadata.ID,
