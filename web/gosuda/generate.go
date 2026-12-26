@@ -45,21 +45,18 @@ func generate(gc *GenerationContext) error {
 		return err
 	}
 
-	for _, path := range list {
-		log.Debug().Str("path", path).Msgf("processing file %s", path)
-		switch strings.ToLower(filepath.Ext(path)) {
-		case ".md", ".markdown":
-			_, err := processMarkdownFile(gc, path)
-			if err != nil {
-				log.Error().Err(err).Str("path", path).Msgf("failed to process markdown file %s", path)
-			}
-		default:
-			log.Debug().Str("path", path).Msgf("skipping %s", path)
-		}
-		log.Debug().Str("path", path).Msgf("processed file %s", path)
+	if err := processRootMarkdownFiles(gc, list); err != nil {
+		return err
 	}
 
 	runTranslationJobs(gc)
+
+	// One-way sync: raw translation files in translations/ override DB entries.
+	if updated, err := syncTranslationsFromDir(gc.DataStore, translationsDir); err != nil {
+		return err
+	} else if updated > 0 {
+		log.Info().Int("updated", updated).Msg("synced raw translation files into datastore")
+	}
 
 	// Remove unused posts
 	for id := range gc.DataStore.Posts {
@@ -79,6 +76,10 @@ func generate(gc *GenerationContext) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// Render post pages for active languages and any unchanged posts that still hold legacy translations.
+	for _, lang := range types.AllLanguages() {
 		err = generatePostPages(gc, lang)
 		if err != nil {
 			return err
@@ -111,6 +112,26 @@ func generate(gc *GenerationContext) error {
 	}
 
 	log.Debug().Msg("done generating website")
+	return nil
+}
+
+// processRootMarkdownFiles processes every markdown file in list, failing fast
+// on the first error. A malformed post stops the build instead of being skipped
+// and then pruned from the database below, which would silently drop its saved
+// translations from the published database.
+func processRootMarkdownFiles(gc *GenerationContext, list []string) error {
+	for _, path := range list {
+		log.Debug().Str("path", path).Msgf("processing file %s", path)
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".md", ".markdown":
+			if _, err := processMarkdownFile(gc, path); err != nil {
+				return fmt.Errorf("process markdown file %s: %w", path, err)
+			}
+		default:
+			log.Debug().Str("path", path).Msgf("skipping %s", path)
+		}
+		log.Debug().Str("path", path).Msgf("processed file %s", path)
+	}
 	return nil
 }
 
