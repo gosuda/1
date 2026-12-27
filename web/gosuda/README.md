@@ -7,7 +7,7 @@ This repository contains the source code for the Gosuda static website and blog.
 ## 🖥️ Local Development
 
 ### Prerequisites
-   - **golang** (1.25+)
+   - **golang** (1.27+)
    - **bun**
    - **LLM API Key** (for translation features)
 
@@ -58,3 +58,7 @@ export LLM_INIT="false"
    git commit -m "Add new blog post: my-new-post"
    git push origin my-branch
    ```
+
+---
+
+[![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
