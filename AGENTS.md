@@ -170,3 +170,11 @@ Run parallel agents as one blobless clone per machine with one worktree per agen
 5. **Run fetches through the workspace tools.** Worktrees share their remote-tracking refs, and two concurrent fetches fail with `cannot lock ref`. `ws-new`, `ws-sync`, `ws-exp`, `suda-log`, `suda-init`, and every `ws.sh` subcommand fetch under one lock in the common Git directory. Fetch with `git suda-ws fetch <args>`; the command hook rewrites a plain `git fetch` to this form. Pushes need no lock, because each workspace pushes its own refs.
 6. **Do not change shared state.** Run `git config` only with `--worktree`. Never run `git gc --prune=now` or `git worktree prune`, and never delete another agent's branch.
 7. **Use separate clones when there is an isolation boundary.** This covers agents in their own container, VM, or remote machine (a worktree's `.git` file holds the absolute path of the clone), agents that push with different GitHub identities (the lander's requester is the pusher), and agents that must not affect each other's Git state.
+
+## 5. Organization Engineering Judgment and Feedback Loop
+
+Follow the active organization engineering judgment rules compiled in [`.agents/rules/gosuda-judgment.md`](./.agents/rules/gosuda-judgment.md).
+
+1. **Source of truth (`//corp/retrospect-insights`)**: Distilled engineering judgments and privacy-safe steering telemetry live in `//corp/retrospect-insights` (internal-only, never exported to public mirrors). Raw 1st-stage conversation transcripts (`Pebble`) remain strictly on each member's local machine and are never committed or autosaved into `gosuda/0` or `gosuda/1`.
+2. **Ownership and promotion**: Each member lands personal distilled cards and anonymized steering snapshots under `//corp/retrospect-insights/<github-login>/` (`git ws-land`). Organization-wide rules under `//corp/retrospect-insights/gosuda/` require peer review (`set require-review` via `git ws-pr`) and compile into `.agents/rules/gosuda-judgment.md` via `retrospect insight sync`.
+3. **Mechanize over prompt bloat**: When `retrospect insight org-report --org gosuda --dir corp/retrospect-insights` reports a rule as `recurring`, codify the check in `.agents/scripts/`, `.github/scripts/capy`, or package `*_test.go` suites and retire it from `.agents/rules/gosuda-judgment.md` with `retrospect insight mechanize`.

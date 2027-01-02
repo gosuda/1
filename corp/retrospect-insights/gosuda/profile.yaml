@@ -1,0 +1,6 @@
+user: gosuda
+schema_version: 1
+scopes:
+  - taste
+  - trait
+  - project
