@@ -1,0 +1,6 @@
+user: gosunuts
+schema_version: 2
+scopes:
+  - global
+  - trait
+  - project
