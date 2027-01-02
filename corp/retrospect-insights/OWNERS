@@ -1,0 +1,10 @@
+# Organization maintainers for //corp/retrospect-insights.
+# Member subdirectories (<handle>/OWNERS) grant self-service landing for personal
+# telemetry snapshots and distilled insight cards, while gosuda/OWNERS enforces
+# set require-review for organization-wide shared rules.
+@lemon-mint
+@gosunuts
+@oesni
+@rabbitson87
+@metaphorics
+@metaphoric-dev
